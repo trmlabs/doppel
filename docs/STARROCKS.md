@@ -112,6 +112,23 @@ When the primary requires TLS on every login, set `MYSQL_PRIMARY_TLS_ENABLED=tru
 - When the client leg and the primary leg differ in TLS, auth exchanges whose password form depends on the transport cannot be relayed: `caching_sha2_password` full authentication (AuthMoreData `0x04`, a cold server cache), `sha256_password`, `mysql_clear_password`, and a client auth packet whose plugin name is missing or not NUL-terminated. The proxy refuses them with an ERR and counts them in `shadow_proxy_tls_failures_total`. Fast auth (`0x03`) and `mysql_native_password` work on any combination. Connect the client with TLS when the primary leg uses TLS (and vice versa) if the primary uses these plugins.
 - `PRIMARY_TLS_ENABLED` is the pgwire flag and does not affect this path.
 
+### Shadow connection setup
+
+The shadow connection is dialed and authenticated in the background once the client's login completes; the client's commands go to the primary straight away. Commands mirrored before the shadow is ready wait in the per-client queue (`SHADOW_QUEUE_SIZE`) and reach the shadow in order once it is; commands that do not fit are dropped (`shadow_proxy_queue_drops_total`). If early session commands (`USE`, `SET`, `COM_STMT_PREPARE`) are dropped this way, the shadow runs later commands in a different session state, which shows up as false differences.
+
+- `SHADOW_HANDSHAKE_TIMEOUT_MS` (default 5000) bounds the dial, the TLS upgrade and the auth exchange; the dial no longer has its own 10 s timeout. `0` uses the default rather than disabling the deadline, because an unbounded setup would hold a goroutine, a socket and a full queue per client; negative fails startup. This differs from `MYSQL_HANDSHAKE_TIMEOUT_MS`, where `0` disables the deadline.
+- If setup fails or times out, the client continues against the primary only (`shadow_proxy_connections_without_shadow_total`, `shadow_proxy_connection_failures_total{target="shadow"}`). Queued and later commands for that client are dropped and counted in `shadow_proxy_shadow_dropped_total{reason="init_failed"}`. The client still goes through the packet-aware proxy loop, so its commands produce primary query-log rows without matching shadow rows and update the per-command metrics.
+- When the client disconnects, the primary and client connections are closed first; the shadow drain (`SHADOW_DRAIN_TIMEOUT_MS`) then includes waiting for a pending setup, so a short session is still mirrored if the shadow comes up in time. When the drain times out, setup is cancelled: the connection is counted in `shadow_proxy_connections_without_shadow_total` (not in `shadow_proxy_connection_failures_total`), and the commands discarded that way are counted as `init_failed`.
+
+### Known edges
+
+Before upgrading, check for clients that use server-side prepared statements, `LOAD DATA LOCAL INFILE` or `COM_CHANGE_USER`.
+
+- Server-side prepared statements (`COM_STMT_PREPARE` responses), `LOAD DATA LOCAL INFILE` uploads and `COM_CHANGE_USER` when the server switches auth plugin are not relayed correctly through the proxy in MySQL mode: only the first packet of a prepare response is forwarded, file data is read as commands, and an auth switch request after `COM_CHANGE_USER` is read as the end of the response, so the session stalls or desyncs. This already applied to sessions with a healthy shadow; it also applies to sessions whose shadow is unavailable (there is no raw byte-copy fallback).
+- Text-protocol `COM_QUERY` traffic is relayed correctly: result sets, OK and ERR responses, multi-statement queries, a result set that ends in an ERR after its rows, and rows of 16 MiB or more split across wire packets.
+- The 16 MiB continuation handling covers row packets only. Column-definition packets of 16 MiB or more are not handled.
+- The pgwire path still sets up its shadow connection synchronously, bounded by its 10 s connect timeout.
+
 ## MySQL packet handling internals
 
 The proxy uses a **buffered MySQL packet reader** to ensure complete packets are forwarded:

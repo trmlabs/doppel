@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -890,7 +891,7 @@ func TestPrimaryDown(t *testing.T) {
 
 // TestShadowDownDoesNotAffectPrimary verifies that shadow failure doesn't impact primary
 func TestShadowDownDoesNotAffectPrimary(t *testing.T) {
-	primaryResponse := []byte("PRIMARY_OK")
+	primaryResponse := buildMySQLOKPacket(1)
 	primaryServer, err := NewMockMySQLServer("root", "primarypass", primaryResponse)
 	if err != nil {
 		t.Fatalf("Failed to create primary mock server: %v", err)
@@ -966,17 +967,12 @@ func TestShadowDownDoesNotAffectPrimary(t *testing.T) {
 		t.Fatalf("Failed to send query: %v", err)
 	}
 
-	buf := make([]byte, 4096)
-	n, err := proxyConn.Read(buf)
+	resp, err := readMySQLPacket(proxyConn)
 	if err != nil {
 		t.Fatalf("Failed to read response from proxy: %v", err)
 	}
-
-	if n == 0 {
-		t.Error("Expected response from primary, got empty response")
-	}
-	if string(buf[:n]) != "PRIMARY_OK" {
-		t.Logf("Got response: %q (length=%d)", string(buf[:n]), n)
+	if !bytes.Equal(resp, primaryResponse) {
+		t.Errorf("response = %x, want the primary's OK %x", resp, primaryResponse)
 	}
 }
 

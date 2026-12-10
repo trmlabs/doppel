@@ -222,3 +222,16 @@ func TestMySQLPrimaryTLSConfig(t *testing.T) {
 		t.Error("MYSQL_PRIMARY_TLS_ENABLED must not set the pgwire PrimaryTLSEnabled flag")
 	}
 }
+
+func TestShadowHandshakeTimeoutConfig(t *testing.T) {
+	cfg := loadConfig()
+	if cfg.ShadowHandshakeTimeout != 5*time.Second {
+		t.Errorf("ShadowHandshakeTimeout default = %v, want 5s", cfg.ShadowHandshakeTimeout)
+	}
+
+	t.Setenv("SHADOW_HANDSHAKE_TIMEOUT_MS", "750")
+	cfg = loadConfig()
+	if cfg.ShadowHandshakeTimeout != 750*time.Millisecond {
+		t.Errorf("ShadowHandshakeTimeout = %v, want 750ms", cfg.ShadowHandshakeTimeout)
+	}
+}

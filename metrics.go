@@ -113,18 +113,22 @@ var (
 			Help: "Total number of shadow write errors",
 		},
 	)
-	// shadowDropped counts frames a worker rejected without enqueuing. Today
-	// the only labeled reason is conn_dead — the worker latched its dead flag
-	// after a write/read I/O error and is dropping the remainder of the
-	// client session's frames instead of retrying on a poisoned socket. Kept
-	// separate from shadow_proxy_queue_drops so the noise-floor distinction
+	// shadowDropped counts commands discarded before reaching the shadow, by reason:
+	//   - conn_dead (pgwire): the worker latched its dead flag after a write/read
+	//     I/O error and drops the rest of the session instead of retrying on a
+	//     poisoned socket.
+	//   - init_failed (MySQL): the background shadow setup failed, timed out or
+	//     was cancelled by a forced close; queued and later commands for that
+	//     client are discarded.
+	//
+	// Kept separate from shadow_proxy_queue_drops so the noise-floor distinction
 	// between "queue full" and "backend gone" stays usable during the cutover.
 	shadowDropped = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "shadow_proxy_shadow_dropped_total",
-			Help: "Total number of shadow frames dropped without enqueue",
+			Help: "Total number of shadow commands discarded before reaching the shadow",
 		},
-		[]string{"reason"}, // "conn_dead"
+		[]string{"reason"}, // "conn_dead", "init_failed"
 	)
 	totalConnections = prometheus.NewCounter(
 		prometheus.CounterOpts{

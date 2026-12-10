@@ -291,6 +291,15 @@ func (r *MySQLPacketReader) ensureBytes(n int) error {
 	return nil
 }
 
+// maxPacketPayload is the largest payload of one wire packet; a packet this
+// long is followed by a continuation packet carrying the rest of the payload.
+const maxPacketPayload = 0xFFFFFF
+
+// packetPayloadLen returns the payload length from a packet's 4-byte header.
+func packetPayloadLen(pkt []byte) int {
+	return int(pkt[0]) | int(pkt[1])<<8 | int(pkt[2])<<16
+}
+
 // ReadMultiPacket reads a potentially multi-packet MySQL command.
 // MySQL uses 16MB max packet size, so large commands are split into multiple packets.
 // This function reads all packets in a sequence (packets with length 0xFFFFFF continue).
@@ -400,6 +409,7 @@ func (r *MySQLPacketReader) ReadFullResponse() (int64, error) {
 
 			// Read row packets until EOF or OK
 			moreResults := false
+			prevFull := false
 		rowLoop:
 			for {
 				pkt, err := r.ReadPacket()
@@ -408,15 +418,24 @@ func (r *MySQLPacketReader) ReadFullResponse() (int64, error) {
 				}
 				totalBytes += int64(len(pkt))
 
-				if len(pkt) >= 5 {
+				// A packet that follows a full-length (0xFFFFFF) one continues a
+				// row of 16 MiB or more: its first byte is row data, not a marker.
+				continuation := prevFull
+				prevFull = packetPayloadLen(pkt) == maxPacketPayload
+				if !continuation && len(pkt) >= 5 {
 					marker := pkt[4]
-					payloadLen := int(pkt[0]) | int(pkt[1])<<8 | int(pkt[2])<<16
+					payloadLen := packetPayloadLen(pkt)
 					// EOF packet (0xFE with small payload) marks end of rows.
 					// We strip CLIENT_DEPRECATE_EOF during auth, so the server always
 					// sends traditional EOF markers — no need to check for OK (0x00).
 					if marker == 0xFE && payloadLen < 9 {
 						moreResults = r.checkMoreResultsInEOFPacket(pkt)
 						break rowLoop
+					}
+					// An ERR ends the rows and the whole response (a text row
+					// never starts with 0xFF, which is not a valid length prefix).
+					if marker == 0xFF {
+						return totalBytes, nil
 					}
 				}
 			}
@@ -617,6 +636,7 @@ func (r *MySQLPacketReader) ReadAndForwardResponse(dest io.Writer) (int64, error
 
 			// Read and forward row packets until EOF or OK
 			moreResults := false
+			prevFull := false
 		rowLoop:
 			for {
 				pkt, err := r.ReadPacket()
@@ -628,15 +648,24 @@ func (r *MySQLPacketReader) ReadAndForwardResponse(dest io.Writer) (int64, error
 				}
 				totalBytes += int64(len(pkt))
 
-				if len(pkt) >= 5 {
+				// A packet that follows a full-length (0xFFFFFF) one continues a
+				// row of 16 MiB or more: its first byte is row data, not a marker.
+				continuation := prevFull
+				prevFull = packetPayloadLen(pkt) == maxPacketPayload
+				if !continuation && len(pkt) >= 5 {
 					marker := pkt[4]
-					payloadLen := int(pkt[0]) | int(pkt[1])<<8 | int(pkt[2])<<16
+					payloadLen := packetPayloadLen(pkt)
 					// EOF packet (0xFE with small payload) marks end of rows.
 					// We strip CLIENT_DEPRECATE_EOF during auth, so the server always
 					// sends traditional EOF markers — no need to check for OK (0x00).
 					if marker == 0xFE && payloadLen < 9 {
 						moreResults = r.checkMoreResultsInEOFPacket(pkt)
 						break rowLoop
+					}
+					// An ERR ends the rows and the whole response (a text row
+					// never starts with 0xFF, which is not a valid length prefix).
+					if marker == 0xFF {
+						return totalBytes, nil
 					}
 				}
 			}

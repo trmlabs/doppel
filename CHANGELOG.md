@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its fixed 10 s timeout. On by default; see Changed. A negative value fails startup.
 - Startup warning when `PRIMARY_TLS_ENABLED` is set in MySQL mode without
   `MYSQL_PRIMARY_TLS_ENABLED`.
+- `SHADOW_HANDSHAKE_TIMEOUT_MS` (default 5000): one deadline over the shadow dial,
+  TLS upgrade and auth. `0` uses the default; a negative value fails startup.
+- `shadow_proxy_shadow_dropped_total{reason="init_failed"}`: commands dropped
+  because the client's shadow connection could not be set up.
 
 ### Fixed (MySQL path)
 
@@ -39,6 +43,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an ERR.
 - `isSSLRequest` no longer logs on every connection, and only treats a packet of
   exactly the SSLRequest length (32-byte payload) as an SSLRequest.
+- A text result set that ends in an ERR after its rows (a query that fails during
+  execution, also in a later result set of a multi-statement query) no longer stalls
+  the session: the ERR ends the response on both the primary and the shadow side.
+  Previously the proxy kept waiting for an EOF and never read the client's next
+  command. Rows of 16 MiB or more, which arrive split across wire packets, are
+  relayed whole: a continuation packet is never read as an ERR or EOF, even when
+  its first byte is 0xFF or 0xFE.
+
+### Known edges (MySQL path)
+
+Before upgrading, check for clients that use server-side prepared statements,
+`LOAD DATA LOCAL INFILE` or `COM_CHANGE_USER`: through the proxy their sessions can
+stall, and from this release that also happens while the shadow is unavailable.
+
+- Server-side prepared statements (`COM_STMT_PREPARE` responses), `LOAD DATA LOCAL
+  INFILE` uploads and `COM_CHANGE_USER` when the server switches auth plugin are not
+  relayed correctly through the proxy: only the first packet of a prepare response
+  is forwarded, file data is read as commands, and an auth switch request after
+  `COM_CHANGE_USER` is read as the end of the response, so the session stalls or
+  desyncs. This already applied to sessions with a healthy shadow; with this release
+  it also applies to sessions whose shadow is unavailable, which were previously
+  relayed by a raw byte copy. Text-protocol `COM_QUERY` traffic (result sets, OK and
+  ERR responses, including multi-statement queries, an ERR after rows and rows split
+  across wire packets) is relayed correctly.
+- The 16 MiB continuation handling covers row packets only; column-definition
+  packets of 16 MiB or more are not handled.
+- Query-log pairing of primary and shadow entries is best effort: commands dropped
+  before the shadow, commands abandoned by a forced close after a drain timeout, and
+  entries the logger drops when its buffer is full have no matching row; with
+  filtering enabled, a client whose shadow setup failed still logs
+  `target=shadow, filtered=true` rows for its filtered commands.
+- pgwire shadow setup is still synchronous, bounded by its 10 s connect timeout.
 
 ### Changed
 
@@ -53,6 +89,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stalled peer could hold the connection open indefinitely. Logins slower than 10 s
   are cut off. Remedy: raise the value, or set `MYSQL_HANDSHAKE_TIMEOUT_MS=0` to
   disable the deadline.
+- MySQL path: the shadow connection is set up in the background instead of before
+  the client's first command, so a slow, hung or unreachable shadow no longer delays
+  or stalls the client.
+  - Commands issued while setup is pending queue in order, bounded by
+    `SHADOW_QUEUE_SIZE`. If the queue overflows during setup, early session
+    commands (`USE`, `SET`, `COM_STMT_PREPARE`) can be dropped and the shadow then
+    runs later commands in a different session state.
+  - The shadow dial now shares the `SHADOW_HANDSHAKE_TIMEOUT_MS` deadline (default
+    5 s) instead of its own fixed 10 s timeout.
+  - A client whose shadow setup fails is now proxied through the same packet-aware
+    loop as mirrored clients instead of a raw byte copy. Its commands produce
+    primary query-log rows with no matching shadow rows, update the per-command
+    metrics and pay the per-packet parse cost.
+  - Commands discarded because a forced close (drain timeout) cancelled a pending
+    setup are counted as `init_failed`, the same as a failed setup.
 - **Renamed**: project, binary, GHCR image, and Go module from
   `starrocks-shadow-proxy` to `doppel`. The proxy is no longer StarRocks-specific:
   it now supports both MySQL/StarRocks and pgwire (Postgres/AlloyDB) wire
