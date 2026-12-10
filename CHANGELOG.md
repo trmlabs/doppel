@@ -7,8 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (MySQL path)
+
+- `MYSQL_PRIMARY_TLS_ENABLED`: TLS from the proxy to the primary, negotiated with an
+  SSLRequest during the handshake and verified with `PRIMARY_TLS_CA_FILE` and the new
+  `PRIMARY_TLS_SERVER_NAME` (shared with the pgwire path). Fails closed: the client
+  gets an ERR packet and no credentials reach the primary.
+- `MYSQL_HANDSHAKE_TIMEOUT_MS`: one deadline over the MySQL connection phase
+  (greeting, TLS, auth) on both the client and primary connections, starting once the
+  TCP connection to the primary is open and cleared after login. The TCP dial keeps
+  its fixed 10 s timeout. On by default; see Changed. A negative value fails startup.
+- Startup warning when `PRIMARY_TLS_ENABLED` is set in MySQL mode without
+  `MYSQL_PRIMARY_TLS_ENABLED`.
+
+### Fixed (MySQL path)
+
+- Auth switch requests on the client-TLS path were forwarded with the wrong sequence
+  number and the client's reply was never relayed. The connection phase is now one
+  loop for all TLS combinations, also handling AuthMoreData.
+- A TLS listener serving a non-TLS client no longer forwards `CLIENT_DEPRECATE_EOF`
+  to the primary.
+- A plain listener clears `CLIENT_SSL` in the server greeting.
+- `CLIENT_DEPRECATE_EOF` is cleared in the greeting as well as stripped from the
+  client's auth packet, so client and primary agree on EOF markers.
+- A primary that is unreachable, fails, times out or sends a malformed packet during
+  the connection phase now gets the client an ERR (1043, SQLSTATE 08S01) at the
+  correct sequence number instead of a bare disconnect, including when the
+  auth-round cap is reached.
+- An ERR greeting from the primary is relayed to the client; a greeting that is not
+  protocol version 10, or is too short to carry the capability flags, is refused with
+  an ERR.
+- `isSSLRequest` no longer logs on every connection, and only treats a packet of
+  exactly the SSLRequest length (32-byte payload) as an SSLRequest.
+
 ### Changed
 
+- **Breaking (MySQL path)**: when the client leg and the primary leg differ in TLS,
+  transport-bound auth exchanges are refused with an ERR instead of relayed:
+  `mysql_clear_password`, `sha256_password`, `caching_sha2_password` full auth (cold
+  server cache), and a client auth packet whose plugin name is missing or not
+  NUL-terminated. This keeps a password sent over TLS from crossing to a plaintext
+  primary. Remedy: use TLS on both legs (or on neither) for users of these plugins.
+- **Breaking (MySQL path)**: the MySQL connection phase (after the TCP dial) now has
+  a 10 s deadline by default (`MYSQL_HANDSHAKE_TIMEOUT_MS=10000`); previously a
+  stalled peer could hold the connection open indefinitely. Logins slower than 10 s
+  are cut off. Remedy: raise the value, or set `MYSQL_HANDSHAKE_TIMEOUT_MS=0` to
+  disable the deadline.
 - **Renamed**: project, binary, GHCR image, and Go module from
   `starrocks-shadow-proxy` to `doppel`. The proxy is no longer StarRocks-specific:
   it now supports both MySQL/StarRocks and pgwire (Postgres/AlloyDB) wire

@@ -198,3 +198,27 @@ func TestDebugLogConfig(t *testing.T) {
 		t.Error("Expected DebugLog to be false when DEBUG_LOG=false")
 	}
 }
+
+func TestMySQLPrimaryTLSConfig(t *testing.T) {
+	cfg := loadConfig()
+	if cfg.MySQLPrimaryTLSEnabled || cfg.PrimaryTLSServerName != "" {
+		t.Error("MySQL primary TLS must default to off with no server name override")
+	}
+	if cfg.MySQLHandshakeTimeout != 10*time.Second {
+		t.Errorf("MySQLHandshakeTimeout default = %v, want 10s", cfg.MySQLHandshakeTimeout)
+	}
+	t.Setenv("MYSQL_HANDSHAKE_TIMEOUT_MS", "2500")
+	if got := loadConfig().MySQLHandshakeTimeout; got != 2500*time.Millisecond {
+		t.Errorf("MYSQL_HANDSHAKE_TIMEOUT_MS=2500 gave %v", got)
+	}
+
+	t.Setenv("MYSQL_PRIMARY_TLS_ENABLED", "true")
+	t.Setenv("PRIMARY_TLS_SERVER_NAME", "db.example.test")
+	cfg = loadConfig()
+	if !cfg.MySQLPrimaryTLSEnabled || cfg.PrimaryTLSServerName != "db.example.test" {
+		t.Error("MYSQL_PRIMARY_TLS_ENABLED / PRIMARY_TLS_SERVER_NAME not loaded")
+	}
+	if cfg.PrimaryTLSEnabled {
+		t.Error("MYSQL_PRIMARY_TLS_ENABLED must not set the pgwire PrimaryTLSEnabled flag")
+	}
+}

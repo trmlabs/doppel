@@ -6,26 +6,32 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
 
 // TCPProxy handles TCP proxying with optional MySQL SSL termination
 type TCPProxy struct {
-	config          *Config
-	primaryAddr     string
-	shadowAddr      string
-	tlsConfig       *tls.Config
-	shadowTLSConfig *tls.Config  // TLS config for shadow connections (proxy as client)
-	queryFilter     *QueryFilter // Optional filter for selective shadow mirroring (nil = mirror all)
+	config           *Config
+	primaryAddr      string
+	shadowAddr       string
+	tlsConfig        *tls.Config
+	primaryTLSConfig *tls.Config  // TLS config for the primary connection (proxy as client); nil = plain TCP
+	shadowTLSConfig  *tls.Config  // TLS config for shadow connections (proxy as client)
+	queryFilter      *QueryFilter // Optional filter for selective shadow mirroring (nil = mirror all)
 }
 
 // NewTCPProxy creates a TCP-level proxy with optional TLS support
 func NewTCPProxy(config *Config) (*TCPProxy, error) {
+	if config.MySQLHandshakeTimeout < 0 {
+		return nil, fmt.Errorf("MYSQL_HANDSHAKE_TIMEOUT_MS must be >= 0 (0 disables the deadline), got %d", config.MySQLHandshakeTimeout.Milliseconds())
+	}
 	proxy := &TCPProxy{
 		config:      config,
 		primaryAddr: fmt.Sprintf("%s:%s", config.PrimaryHost, config.PrimaryPort),
@@ -43,6 +49,21 @@ func NewTCPProxy(config *Config) (*TCPProxy, error) {
 			MinVersion:   tls.VersionTLS12,
 		}
 		log.Printf("TLS enabled for client connections with cert: %s", config.TLSCertFile)
+	}
+
+	// Configure TLS for the primary connection (proxy as client). Fails startup on
+	// an unreadable CA bundle rather than falling back to plain TCP.
+	if config.PrimaryTLSEnabled && !config.MySQLPrimaryTLSEnabled {
+		log.Printf("WARNING: PRIMARY_TLS_ENABLED applies to the pgwire path only; set MYSQL_PRIMARY_TLS_ENABLED=true for TLS to a MySQL primary. Primary connections use plain TCP.")
+	}
+	if config.MySQLPrimaryTLSEnabled {
+		primaryTLS, err := buildPrimaryTLSConfig(config)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build primary TLS config: %w", err)
+		}
+		proxy.primaryTLSConfig = primaryTLS
+		log.Printf("TLS enabled for primary connections (server_name=%s, custom_ca=%v, insecure_skip_verify=%v)",
+			primaryTLS.ServerName, config.PrimaryTLSCAFile != "", config.PrimaryTLSInsecureSkipVerify)
 	}
 
 	// Configure TLS for shadow connections (proxy as client)
@@ -84,35 +105,25 @@ func (p *TCPProxy) handleConnection(clientConn net.Conn, logger *QueryLogger) {
 	totalConnections.Inc()
 	defer activeConnections.Dec()
 
-	// Connect to primary backend (plain TCP)
-	primaryConn, err := p.dialBackend(p.primaryAddr)
+	// Connect to primary backend. TCP first; TLS (if enabled) is negotiated in-band
+	// during the MySQL handshake.
+	rawPrimary, err := p.dialBackend(p.primaryAddr)
 	if err != nil {
 		log.Printf("Failed to connect to primary: %v", err)
 		connectionFailures.WithLabelValues("primary").Inc()
+		p.refuseClient(clientConn, 0, upstreamFailureMessage(err))
+		return
+	}
+	defer rawPrimary.Close()
+	debugf(p.config, "handleConnection: connected to primary")
+
+	clientConn, primaryConn, err := p.establishPrimarySession(clientConn, rawPrimary)
+	if err != nil {
+		log.Printf("MySQL handshake failed: %v", err)
 		return
 	}
 	defer primaryConn.Close()
-	debugf(p.config, "handleConnection: connected to primary")
-
-	// Handle MySQL protocol handshake
-	if p.tlsConfig != nil {
-		debugf(p.config, "handleConnection: TLS enabled, starting SSL upgrade")
-		clientConn, err = p.handleMySQLSSLUpgrade(clientConn, primaryConn)
-		if err != nil {
-			log.Printf("MySQL SSL handshake failed: %v", err)
-			tlsFailures.Inc()
-			return
-		}
-		debugf(p.config, "handleConnection: SSL upgrade complete")
-	} else {
-		// For non-TLS connections, we still need to forward the MySQL handshake
-		debugf(p.config, "handleConnection: forwarding MySQL handshake (non-TLS)")
-		if err := p.forwardMySQLHandshake(clientConn, primaryConn); err != nil {
-			log.Printf("MySQL handshake failed: %v", err)
-			return
-		}
-		debugf(p.config, "handleConnection: handshake complete")
-	}
+	debugf(p.config, "handleConnection: handshake complete")
 
 	// Create shadow worker (single connection per client)
 	debugf(p.config, "handleConnection: creating shadow worker (queue_size=%d)...", p.config.ShadowQueueSize)
@@ -137,230 +148,243 @@ func (p *TCPProxy) handleConnection(clientConn net.Conn, logger *QueryLogger) {
 	debugf(p.config, "handleConnection: proxy session ended")
 }
 
-// handleMySQLSSLUpgrade handles the MySQL protocol SSL upgrade
-// Returns the upgraded connection (TLS if client requested, plain if not)
-func (p *TCPProxy) handleMySQLSSLUpgrade(clientConn net.Conn, primaryConn net.Conn) (net.Conn, error) {
-	debugf(p.config, "handleMySQLSSLUpgrade: starting SSL upgrade flow")
+// maxAuthRounds bounds the auth exchange (auth switch, auth-more-data) so a
+// misbehaving server cannot keep the handshake loop alive forever.
+const maxAuthRounds = 8
 
-	// Step 1: Read handshake from primary backend
+// establishPrimarySession runs the MySQL connection phase between the client and
+// the primary and returns the connections to use for the command phase. Either
+// may be upgraded to TLS:
+//   - client side, when the listener terminates TLS and the client sends an SSLRequest;
+//   - primary side, when MYSQL_PRIMARY_TLS_ENABLED is set. This fails closed: if the
+//     primary does not advertise SSL or the TLS handshake fails, the client gets an
+//     ERR packet and is disconnected rather than proxied over plaintext.
+//
+// Each TLS upgrade consumes one sequence number on its own leg, so packets are
+// renumbered by the difference between the two legs. The whole phase runs under
+// one deadline on both connections, cleared once the primary accepts the login.
+func (p *TCPProxy) establishPrimarySession(clientConn, primaryConn net.Conn) (net.Conn, net.Conn, error) {
+	if timeout := p.config.MySQLHandshakeTimeout; timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		_ = clientConn.SetDeadline(deadline)
+		_ = primaryConn.SetDeadline(deadline)
+	}
+
 	handshake, err := readMySQLPacket(primaryConn)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read handshake from primary: %w", err)
+		p.refuseClient(clientConn, 0, upstreamFailureMessage(err))
+		return nil, nil, fmt.Errorf("failed to read handshake from primary: %w", err)
 	}
-	debugf(p.config, "handleMySQLSSLUpgrade: got handshake from primary (%d bytes)", len(handshake))
+	debugf(p.config, "establishPrimarySession: got handshake from primary (%d bytes)", len(handshake))
 
-	// Step 2: Modify handshake to advertise SSL support
-	handshake = modifyHandshakeForSSL(handshake)
-	debugf(p.config, "handleMySQLSSLUpgrade: modified handshake for SSL")
+	switch {
+	case len(handshake) > 4 && handshake[4] == 0xFF:
+		_, _ = clientConn.Write(handshake)
+		return nil, nil, fmt.Errorf("primary refused the connection: %s", mysqlErrMessage(handshake))
+	case len(handshake) < 5 || handshake[4] != 0x0a:
+		p.refuseClient(clientConn, 0, "unsupported handshake from upstream server")
+		return nil, nil, fmt.Errorf("primary sent an unsupported handshake (protocol version byte not 10)")
+	case handshakeCapHighOffset(handshake) < 0:
+		p.refuseClient(clientConn, 0, "unsupported handshake from upstream server")
+		return nil, nil, fmt.Errorf("primary sent a truncated handshake (%d bytes, no capability flags)", len(handshake))
+	}
 
-	// Step 3: Send modified handshake to client
+	if p.primaryTLSConfig != nil && !handshakeAdvertisesSSL(handshake) {
+		tlsFailures.Inc()
+		p.refuseClient(clientConn, 0, "upstream server does not support TLS")
+		return nil, nil, fmt.Errorf("primary does not advertise CLIENT_SSL; MYSQL_PRIMARY_TLS_ENABLED is set, refusing plaintext")
+	}
+
+	// Advertise SSL to the client only when this proxy can terminate it.
+	if p.tlsConfig != nil {
+		handshake = modifyHandshakeForSSL(handshake)
+	} else {
+		handshake = clearHandshakeSSL(handshake)
+	}
+	handshake = clearHandshakeDeprecateEOF(handshake)
 	if _, err := clientConn.Write(handshake); err != nil {
-		return nil, fmt.Errorf("failed to send handshake to client: %w", err)
-	}
-	debugf(p.config, "handleMySQLSSLUpgrade: sent handshake to client")
-
-	// Step 4: Read client's response
-	clientResponse, err := readMySQLPacket(clientConn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read client response: %w", err)
-	}
-	debugf(p.config, "handleMySQLSSLUpgrade: got client response (%d bytes)", len(clientResponse))
-
-	// Step 5: Check if client wants SSL upgrade
-	if isSSLRequest(clientResponse) {
-		debugf(p.config, "handleMySQLSSLUpgrade: client requested SSL upgrade, performing TLS handshake")
-
-		// Upgrade to TLS
-		tlsConn := tls.Server(clientConn, p.tlsConfig)
-		if err := tlsConn.Handshake(); err != nil {
-			return nil, fmt.Errorf("TLS handshake failed: %w", err)
-		}
-		tlsUpgrades.Inc()
-		debugf(p.config, "handleMySQLSSLUpgrade: TLS handshake successful")
-
-		// Read the actual auth packet from client (now over TLS)
-		debugf(p.config, "handleMySQLSSLUpgrade: reading auth packet from TLS connection...")
-		clientResponse, err = readMySQLPacket(tlsConn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read auth packet after TLS upgrade: %w", err)
-		}
-		debugf(p.config, "handleMySQLSSLUpgrade: got auth packet (%d bytes, seq=%d)", len(clientResponse), clientResponse[3])
-
-		// Remove unsupported capabilities (SSL, DEPRECATE_EOF) before forwarding to primary
-		clientResponse = removeUnsupportedCapabilities(clientResponse)
-
-		// Fix sequence number: client sent SSL request (seq 1) then auth (seq 2)
-		// But primary only saw handshake (seq 0), so it expects seq 1
-		clientResponse[3] = 1
-		debugf(p.config, "handleMySQLSSLUpgrade: fixed seq to 1, forwarding to primary")
-
-		// Forward auth packet to primary (plain TCP)
-		if _, err := primaryConn.Write(clientResponse); err != nil {
-			return nil, fmt.Errorf("failed to forward auth to primary: %w", err)
-		}
-		debugf(p.config, "handleMySQLSSLUpgrade: auth packet forwarded to primary")
-
-		// Read auth response from primary and forward to client
-		debugf(p.config, "handleMySQLSSLUpgrade: reading auth response from primary...")
-		authResponse, err := readMySQLPacket(primaryConn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read auth response from primary: %w", err)
-		}
-
-		// Check if it's OK (0x00) or Error (0xFF) packet
-		respType := byte(0)
-		if len(authResponse) > 4 {
-			respType = authResponse[4]
-			switch respType {
-			case 0xFF:
-				log.Printf("handleMySQLSSLUpgrade: got ERROR response from primary")
-			case 0x00:
-				debugf(p.config, "handleMySQLSSLUpgrade: got OK response from primary")
-			case 0xFE:
-				debugf(p.config, "handleMySQLSSLUpgrade: got auth switch request from primary")
-			}
-		}
-
-		// Fix sequence number for client:
-		// Client sent: SSL request (seq 1), then auth (seq 2)
-		// Primary saw: auth (seq 1), so it responds with seq 2
-		// Client expects: seq 3
-		// So we change seq from 2 to 3
-		debugf(p.config, "handleMySQLSSLUpgrade: got auth response (%d bytes, seq=%d), adjusting seq to 3", len(authResponse), authResponse[3])
-		authResponse[3] = 3
-
-		if _, err := tlsConn.Write(authResponse); err != nil {
-			return nil, fmt.Errorf("failed to forward auth response to client: %w", err)
-		}
-		debugf(p.config, "handleMySQLSSLUpgrade: session established (type=0x%02X)", respType)
-
-		return tlsConn, nil
+		return nil, nil, fmt.Errorf("failed to send handshake to client: %w", err)
 	}
 
-	// Client doesn't want SSL, forward the auth packet to primary
-	debugf(p.config, "handleMySQLSSLUpgrade: client did not request SSL, forwarding auth to primary")
-	if _, err := primaryConn.Write(clientResponse); err != nil {
-		return nil, fmt.Errorf("failed to forward auth to primary: %w", err)
-	}
-
-	// Read auth response from primary and forward to client
-	authResponse, err := readMySQLPacket(primaryConn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read auth response from primary (non-SSL): %w", err)
-	}
-
-	// Handle auth switch request (0xFE)
-	if len(authResponse) > 4 && authResponse[4] == 0xFE {
-		debugf(p.config, "handleMySQLSSLUpgrade: auth switch requested (non-SSL path)")
-		if _, err := clientConn.Write(authResponse); err != nil {
-			return nil, fmt.Errorf("failed to forward auth switch to client: %w", err)
-		}
-		switchResponse, err := readMySQLPacket(clientConn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read auth switch response: %w", err)
-		}
-		if _, err := primaryConn.Write(switchResponse); err != nil {
-			return nil, fmt.Errorf("failed to forward auth switch response: %w", err)
-		}
-		authResponse, err = readMySQLPacket(primaryConn)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read final auth response: %w", err)
-		}
-	}
-
-	// Forward auth response to client
-	if _, err := clientConn.Write(authResponse); err != nil {
-		return nil, fmt.Errorf("failed to forward auth response to client (non-SSL): %w", err)
-	}
-
-	if len(authResponse) > 4 {
-		if authResponse[4] == 0xFF {
-			return nil, fmt.Errorf("primary authentication failed (non-SSL)")
-		}
-		debugf(p.config, "handleMySQLSSLUpgrade: auth successful (non-SSL, type=0x%02X)", authResponse[4])
-	}
-
-	return clientConn, nil
-}
-
-// forwardMySQLHandshake forwards the MySQL handshake between primary and client for non-TLS connections.
-// This is necessary because the new proxyWithMirrorWorker architecture expects the handshake to be
-// complete before entering the request-response loop.
-func (p *TCPProxy) forwardMySQLHandshake(clientConn net.Conn, primaryConn net.Conn) error {
-	// Step 1: Read handshake from primary
-	handshake, err := readMySQLPacket(primaryConn)
-	if err != nil {
-		return fmt.Errorf("failed to read handshake from primary: %w", err)
-	}
-	debugf(p.config, "forwardMySQLHandshake: got handshake from primary (%d bytes)", len(handshake))
-
-	// Step 2: Forward handshake to client
-	if _, err := clientConn.Write(handshake); err != nil {
-		return fmt.Errorf("failed to send handshake to client: %w", err)
-	}
-
-	// Step 3: Read auth response from client
 	authPacket, err := readMySQLPacket(clientConn)
 	if err != nil {
-		return fmt.Errorf("failed to read auth from client: %w", err)
+		return nil, nil, fmt.Errorf("failed to read auth from client: %w", err)
 	}
-	debugf(p.config, "forwardMySQLHandshake: got auth from client (%d bytes)", len(authPacket))
 
-	// Step 4: Strip CLIENT_DEPRECATE_EOF before forwarding to primary.
-	// The proxy's response parser expects traditional EOF markers in result sets.
-	// Without this, the MySQL CLI negotiates EOF-less protocol and the parser
-	// exits early, leaving bytes unforwarded to the client (deadlock).
+	clientTLS := false
+	var clientSeqShift byte // sequence numbers consumed by the client-side TLS upgrade
+	if p.tlsConfig != nil && isSSLRequest(authPacket) {
+		tlsConn := tls.Server(clientConn, p.tlsConfig)
+		if err := tlsConn.Handshake(); err != nil {
+			tlsFailures.Inc()
+			return nil, nil, fmt.Errorf("client TLS handshake failed: %w", err)
+		}
+		tlsUpgrades.Inc()
+		clientConn = tlsConn
+		clientTLS = true
+		clientSeqShift = 1
+		authPacket, err = readMySQLPacket(clientConn)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read auth packet after TLS upgrade: %w", err)
+		}
+		debugf(p.config, "establishPrimarySession: client TLS established")
+	}
+	clientNextSeq := authPacket[3] + 1 // next sequence number the client expects
+	// refuseUpstream answers a failed primary read or write with an ERR at the
+	// sequence number the client expects next.
+	refuseUpstream := func(err error) (net.Conn, net.Conn, error) {
+		p.refuseClient(clientConn, clientNextSeq, upstreamFailureMessage(err))
+		return nil, nil, err
+	}
+
+	// The response parser needs traditional EOF markers, and the primary leg's TLS
+	// is decided by this proxy, not the client.
 	authPacket = removeUnsupportedCapabilities(authPacket)
+
+	primaryTLS := p.primaryTLSConfig != nil
+	mixedTransport := clientTLS != primaryTLS
+	if mixedTransport {
+		plugin, ok := authPacketPluginName(authPacket)
+		if !ok || pluginNeedsSameTransport(plugin) {
+			tlsFailures.Inc()
+			p.refuseClient(clientConn, clientNextSeq, mixedTransportAuthMessage)
+			if !ok {
+				return nil, nil, fmt.Errorf("client auth packet plugin cannot be parsed; refusing to relay it between legs with different TLS")
+			}
+			return nil, nil, fmt.Errorf("client auth plugin %q cannot be relayed between legs with different TLS", plugin)
+		}
+	}
+
+	var primarySeqShift byte // sequence numbers consumed by the primary-side TLS upgrade
+	if primaryTLS {
+		sslRequest, err := buildSSLRequestFromAuth(authPacket, 1)
+		if err != nil {
+			p.refuseClient(clientConn, clientNextSeq, "client protocol not supported")
+			return nil, nil, err
+		}
+		if _, err := primaryConn.Write(sslRequest); err != nil {
+			return refuseUpstream(fmt.Errorf("failed to send SSLRequest to primary: %w", err))
+		}
+		tlsConn := tls.Client(primaryConn, p.primaryTLSConfig)
+		if err := tlsConn.Handshake(); err != nil {
+			tlsFailures.Inc()
+			msg := "TLS to upstream server failed"
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				msg = upstreamFailureMessage(err)
+			}
+			p.refuseClient(clientConn, clientNextSeq, msg)
+			return nil, nil, fmt.Errorf("primary TLS handshake failed: %w", err)
+		}
+		primaryConn = tlsConn
+		primarySeqShift = 1
+		authPacket = setClientSSL(authPacket)
+		debugf(p.config, "establishPrimarySession: primary TLS established")
+	}
+
+	// Renumber client->primary packets by (primary shift - client shift); the
+	// reverse direction by the opposite amount. Byte arithmetic wraps like the protocol.
+	toPrimary := func(pkt []byte) { pkt[3] = pkt[3] - clientSeqShift + primarySeqShift }
+	toClient := func(pkt []byte) { pkt[3] = pkt[3] - primarySeqShift + clientSeqShift }
+
+	toPrimary(authPacket)
 	if _, err := primaryConn.Write(authPacket); err != nil {
-		return fmt.Errorf("failed to forward auth to primary: %w", err)
+		return refuseUpstream(fmt.Errorf("failed to forward auth to primary: %w", err))
 	}
 
-	// Step 5: Read auth response from primary
-	authResponse, err := readMySQLPacket(primaryConn)
-	if err != nil {
-		return fmt.Errorf("failed to read auth response from primary: %w", err)
-	}
-
-	// Check if it's an auth switch request (0xFE) - need to handle multi-round auth
-	if len(authResponse) > 4 && authResponse[4] == 0xFE {
-		debugf(p.config, "forwardMySQLHandshake: auth switch requested, forwarding")
-		// Forward auth switch to client
-		if _, err := clientConn.Write(authResponse); err != nil {
-			return fmt.Errorf("failed to forward auth switch to client: %w", err)
-		}
-
-		// Read client's auth switch response
-		switchResponse, err := readMySQLPacket(clientConn)
+	for round := 0; round < maxAuthRounds; round++ {
+		resp, err := readMySQLPacket(primaryConn)
 		if err != nil {
-			return fmt.Errorf("failed to read auth switch response: %w", err)
+			return refuseUpstream(fmt.Errorf("failed to read auth response from primary: %w", err))
+		}
+		if len(resp) < 5 {
+			return refuseUpstream(fmt.Errorf("auth response from primary too short (%d bytes)", len(resp)))
+		}
+		toClient(resp)
+
+		switch resp[4] {
+		case 0x00, 0xFF, 0x01, 0xFE:
+		default:
+			p.refuseClient(clientConn, clientNextSeq, "unexpected response from upstream server")
+			return nil, nil, fmt.Errorf("unexpected auth response type 0x%02X from primary", resp[4])
 		}
 
-		// Forward to primary
-		if _, err := primaryConn.Write(switchResponse); err != nil {
-			return fmt.Errorf("failed to forward auth switch response: %w", err)
+		// Full auth sends the password in a form tied to the primary leg's
+		// transport (cleartext over TLS, RSA otherwise); never relay it across legs.
+		fullAuth := resp[4] == 0x01 && len(resp) > 5 && resp[5] == 0x04
+		switchesToTransportBound := resp[4] == 0xFE && pluginNeedsSameTransport(authSwitchPluginName(resp))
+		if mixedTransport && (fullAuth || switchesToTransportBound) {
+			tlsFailures.Inc()
+			p.refuseClient(clientConn, resp[3], mixedTransportAuthMessage)
+			return nil, nil, fmt.Errorf("primary requested a transport-bound auth exchange; client and primary TLS differ")
 		}
 
-		// Read final auth result
-		authResponse, err = readMySQLPacket(primaryConn)
+		if _, err := clientConn.Write(resp); err != nil {
+			return nil, nil, fmt.Errorf("failed to forward auth response to client: %w", err)
+		}
+		clientNextSeq = resp[3] + 1
+
+		switch resp[4] {
+		case 0x00: // OK
+			debugf(p.config, "establishPrimarySession: primary auth successful")
+			_ = clientConn.SetDeadline(time.Time{})
+			_ = primaryConn.SetDeadline(time.Time{})
+			return clientConn, primaryConn, nil
+		case 0xFF: // ERR
+			authFailures.WithLabelValues("primary").Inc()
+			return nil, nil, fmt.Errorf("primary authentication failed: %s", mysqlErrMessage(resp))
+		case 0x01: // AuthMoreData: 0x03 = fast auth success (server sends OK next); else the client answers
+			if len(resp) > 5 && resp[5] == 0x03 {
+				continue
+			}
+		case 0xFE: // AuthSwitchRequest: the client answers with the new plugin's response
+		}
+
+		clientResp, err := readMySQLPacket(clientConn)
 		if err != nil {
-			return fmt.Errorf("failed to read final auth response: %w", err)
+			return nil, nil, fmt.Errorf("failed to read auth continuation from client: %w", err)
+		}
+		clientNextSeq = clientResp[3] + 1
+		toPrimary(clientResp)
+		if _, err := primaryConn.Write(clientResp); err != nil {
+			return refuseUpstream(fmt.Errorf("failed to forward auth continuation to primary: %w", err))
 		}
 	}
+	p.refuseClient(clientConn, clientNextSeq, "authentication did not complete")
+	return nil, nil, fmt.Errorf("primary auth did not complete after %d rounds", maxAuthRounds)
+}
 
-	// Step 6: Forward auth response to client
-	if _, err := clientConn.Write(authResponse); err != nil {
-		return fmt.Errorf("failed to forward auth response to client: %w", err)
+const mixedTransportAuthMessage = "authentication method requires the same TLS mode on the client and upstream connections"
+
+// upstreamFailureMessage is the client-facing ERR message for a failed read or
+// write on the primary connection during the connection phase.
+func upstreamFailureMessage(err error) string {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return "timed out waiting for upstream server"
 	}
+	return "upstream server connection failed"
+}
 
-	// Check if auth succeeded
-	if len(authResponse) > 4 {
-		if authResponse[4] == 0xFF {
-			return fmt.Errorf("primary authentication failed")
-		}
-		debugf(p.config, "forwardMySQLHandshake: primary auth successful (type=0x%02X)", authResponse[4])
+// refuseClient sends the client a generic ERR packet before the proxy closes the
+// connection, so it fails with a message rather than a bare disconnect. The
+// write gets its own short deadline because the handshake deadline may have expired.
+func (p *TCPProxy) refuseClient(clientConn net.Conn, seq byte, message string) {
+	_ = clientConn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := clientConn.Write(buildMySQLErrPacket(seq, erHandshakeError, "08S01", "proxy: "+message)); err != nil {
+		debugf(p.config, "refuseClient: failed to send ERR: %v", err)
 	}
+}
 
-	return nil
+// mysqlErrMessage returns the human-readable message of an ERR packet.
+func mysqlErrMessage(pkt []byte) string {
+	const headerAndCode = 4 + 1 + 2
+	if len(pkt) <= headerAndCode {
+		return "(no message)"
+	}
+	msg := pkt[headerAndCode:]
+	if len(msg) >= 6 && msg[0] == '#' {
+		msg = msg[6:]
+	}
+	return string(msg)
 }
 
 // authenticateWithShadow performs MySQL authentication with the shadow cluster

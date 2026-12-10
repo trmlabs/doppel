@@ -31,9 +31,14 @@ type Config struct {
 	TLSCertFile string
 	TLSKeyFile  string
 	// Backend-side TLS (proxy as client). Required against AlloyDB.
-	PrimaryTLSEnabled            bool
+	PrimaryTLSEnabled            bool // pgwire path only
 	PrimaryTLSCAFile             string
 	PrimaryTLSInsecureSkipVerify bool
+	PrimaryTLSServerName         string // Name verified against the primary cert (empty = PrimaryHost)
+	MySQLPrimaryTLSEnabled       bool   // MySQL path: upgrade the primary connection with an SSLRequest
+	// MySQL path: deadline for the connection phase (greeting, TLS, auth), from TCP connect to login, on
+	// both the client and primary connections. 0 disables it; negative is rejected.
+	MySQLHandshakeTimeout time.Duration
 	// Shadow queue and timeout configuration
 	ShadowQueueSize            int
 	ShadowReadTimeout          time.Duration
@@ -111,6 +116,9 @@ func loadConfig() *Config {
 		PrimaryTLSEnabled:            getEnv("PRIMARY_TLS_ENABLED", "false") == "true",
 		PrimaryTLSCAFile:             getEnv("PRIMARY_TLS_CA_FILE", ""),
 		PrimaryTLSInsecureSkipVerify: getEnv("PRIMARY_TLS_INSECURE_SKIP_VERIFY", "false") == "true",
+		PrimaryTLSServerName:         getEnv("PRIMARY_TLS_SERVER_NAME", ""),
+		MySQLPrimaryTLSEnabled:       getEnv("MYSQL_PRIMARY_TLS_ENABLED", "false") == "true",
+		MySQLHandshakeTimeout:        time.Duration(getEnvInt("MYSQL_HANDSHAKE_TIMEOUT_MS", 10000)) * time.Millisecond,
 		// Shadow queue and timeout configuration (with sensible defaults)
 		ShadowQueueSize:            getEnvInt("SHADOW_QUEUE_SIZE", 10000),
 		ShadowReadTimeout:          time.Duration(getEnvInt("SHADOW_READ_TIMEOUT_SECONDS", 30)) * time.Second,

@@ -867,11 +867,12 @@ func TestPrimaryDown(t *testing.T) {
 	defer shadowServer.Close()
 
 	shadowParts := strings.Split(shadowServer.Addr(), ":")
+	primaryHost, primaryPort := closedAddr(t)
 
 	config := &Config{
 		ListenAddr:         "127.0.0.1:0",
-		PrimaryHost:        "127.0.0.1",
-		PrimaryPort:        "59999",
+		PrimaryHost:        primaryHost,
+		PrimaryPort:        primaryPort,
 		ShadowHost:         shadowParts[0],
 		ShadowPort:         shadowParts[1],
 		ShadowReadTimeout:  30 * time.Second,
@@ -883,44 +884,8 @@ func TestPrimaryDown(t *testing.T) {
 		t.Fatalf("NewTCPProxy failed: %v", err)
 	}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create proxy listener: %v", err)
-	}
-	defer listener.Close()
-
-	done := make(chan bool)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			done <- true
-			return
-		}
-		proxy.handleConnection(conn, nil)
-		done <- true
-	}()
-
-	proxyConn, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("Failed to connect to proxy: %v", err)
-	}
-	defer proxyConn.Close()
-
-	proxyConn.Write([]byte("TEST_QUERY"))
-
-	proxyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 4096)
-	_, err = proxyConn.Read(buf)
-
-	if err == nil {
-		t.Error("Expected error when primary is down, but got successful read")
-	}
-
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Error("Handler did not complete in time")
-	}
+	conn, done := startProxyDone(t, proxy)
+	expectHandshakeRefusal(t, conn, done)
 }
 
 // TestShadowDownDoesNotAffectPrimary verifies that shadow failure doesn't impact primary

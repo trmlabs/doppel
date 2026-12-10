@@ -99,6 +99,19 @@ The proxy implements MySQL protocol SSL upgrade following the same pattern as St
 
 This allows clients to connect with `--ssl-mode=REQUIRED` while backend connections remain plain TCP.
 
+On a plain listener (`TLS_ENABLED=false`) the proxy clears `CLIENT_SSL` in the greeting it forwards, so clients do not attempt an upgrade the proxy cannot serve. It always clears `CLIENT_DEPRECATE_EOF` in the greeting, because the response parser needs traditional EOF markers.
+
+The MySQL connection phase (greeting, both TLS upgrades and the auth exchange) runs under one deadline on the client and primary connections, `MYSQL_HANDSHAKE_TIMEOUT_MS` (default 10000, `0` disables, negative fails startup). The deadline starts once the TCP connection to the primary is open; the TCP dial itself keeps its fixed 10 s timeout. It is cleared once the primary accepts the login, so idle sessions are unaffected. If the primary times out or fails during this phase, the client receives an ERR (1043, SQLSTATE 08S01) before the disconnect.
+
+### TLS to the primary
+
+When the primary requires TLS on every login, set `MYSQL_PRIMARY_TLS_ENABLED=true`. After the client's auth packet arrives, the proxy sends its own SSLRequest to the primary (reusing the client's capabilities), completes a verified TLS handshake, then forwards the auth packet over TLS. Client-side and primary-side TLS are independent; sequence numbers are renumbered on each leg.
+
+- Verification uses `PRIMARY_TLS_CA_FILE` (empty = system roots) and `PRIMARY_TLS_SERVER_NAME` (empty = `PRIMARY_HOST`). Set the server name when `PRIMARY_HOST` is an IP or a name the cert does not cover.
+- Fails closed: if the primary does not advertise `CLIENT_SSL`, or the handshake or verification fails, the client receives an ERR packet (1043, SQLSTATE 08S01) and is disconnected; no credentials are sent. `shadow_proxy_tls_failures_total` counts these.
+- When the client leg and the primary leg differ in TLS, auth exchanges whose password form depends on the transport cannot be relayed: `caching_sha2_password` full authentication (AuthMoreData `0x04`, a cold server cache), `sha256_password`, `mysql_clear_password`, and a client auth packet whose plugin name is missing or not NUL-terminated. The proxy refuses them with an ERR and counts them in `shadow_proxy_tls_failures_total`. Fast auth (`0x03`) and `mysql_native_password` work on any combination. Connect the client with TLS when the primary leg uses TLS (and vice versa) if the primary uses these plugins.
+- `PRIMARY_TLS_ENABLED` is the pgwire flag and does not affect this path.
+
 ## MySQL packet handling internals
 
 The proxy uses a **buffered MySQL packet reader** to ensure complete packets are forwarded:
