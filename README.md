@@ -215,7 +215,11 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 | `TLS_CERT_FILE` | Path to TLS certificate | `/certs/tls.crt` |
 | `TLS_KEY_FILE` | Path to TLS private key | `/certs/tls.key` |
 | `PRIMARY_TLS_ENABLED` | (pgwire) Backend-side TLS initiation. Required against AlloyDB. | `false` |
-| `PRIMARY_TLS_CA_FILE` | (pgwire) PEM bundle for verifying the backend cert. Empty = system roots. | `""` |
+| `MYSQL_PRIMARY_TLS_ENABLED` | (mysql) Upgrade the primary connection with an SSLRequest and verify its cert. Fails closed: no plaintext fallback. | `false` |
+| `MYSQL_HANDSHAKE_TIMEOUT_MS` | (mysql) Deadline for the MySQL connection phase (greeting, TLS, auth) on the client and primary connections, starting once the TCP connection to the primary is open (the dial keeps its fixed 10 s timeout); cleared after login. `0` disables; negative fails startup. | `10000` |
+| `PRIMARY_TLS_CA_FILE` | PEM bundle for verifying the primary cert (both protocols). Empty = system roots. | `""` |
+| `PRIMARY_TLS_SERVER_NAME` | Name verified against the primary cert (both protocols). Empty = `PRIMARY_HOST`. | `""` |
+| `PRIMARY_TLS_INSECURE_SKIP_VERIFY` | Skip primary cert verification (dev only, both protocols). | `false` |
 | `SHADOW_TLS_ENABLED` | Enable TLS for shadow connections | `false` |
 | `SHADOW_TLS_INSECURE` | Skip cert verification (dev only — logs WARNING on startup) | `false` |
 

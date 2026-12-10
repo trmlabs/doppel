@@ -31,10 +31,20 @@ func loadBackendTLSConfig(config *Config) (*tls.Config, error) {
 	if !config.PrimaryTLSEnabled {
 		return nil, nil
 	}
+	return buildPrimaryTLSConfig(config)
+}
+
+// buildPrimaryTLSConfig builds the proxy-as-client TLS config for the primary
+// from the shared PRIMARY_TLS_* settings. Both protocol paths use it.
+func buildPrimaryTLSConfig(config *Config) (*tls.Config, error) {
+	serverName := config.PrimaryTLSServerName
+	if serverName == "" {
+		serverName = config.PrimaryHost
+	}
 	tlsConf := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: config.PrimaryTLSInsecureSkipVerify, //nolint:gosec // dev opt-in only; docs warn prod
-		ServerName:         config.PrimaryHost,
+		ServerName:         serverName,
 	}
 	if config.PrimaryTLSCAFile != "" {
 		caPEM, err := os.ReadFile(config.PrimaryTLSCAFile)
