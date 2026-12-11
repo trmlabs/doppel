@@ -69,13 +69,11 @@ func NewTCPProxy(config *Config) (*TCPProxy, error) {
 	}
 
 	// Configure TLS for shadow connections (proxy as client)
-	if config.ShadowTLSEnabled {
-		proxy.shadowTLSConfig = &tls.Config{
-			InsecureSkipVerify: config.ShadowTLSInsecure,
-			MinVersion:         tls.VersionTLS12,
-		}
-		log.Printf("TLS enabled for shadow connections (insecure=%v)", config.ShadowTLSInsecure)
+	shadowTLS, err := buildShadowTLSConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build shadow TLS config: %w", err)
 	}
+	proxy.shadowTLSConfig = shadowTLS
 
 	return proxy, nil
 }
@@ -447,7 +445,7 @@ func (p *TCPProxy) authenticateWithShadow(shadowConn net.Conn) (net.Conn, error)
 		// Upgrade to TLS (proxy is the client here)
 		tlsConn := tls.Client(shadowConn, p.shadowTLSConfig)
 		if err := tlsConn.Handshake(); err != nil {
-			tlsFailures.Inc()
+			recordShadowTLSHandshakeError(err, p.shadowTLSConfig.ServerName)
 			return nil, fmt.Errorf("TLS handshake with shadow failed: %w", err)
 		}
 		debugf(p.config, "authenticateWithShadow: TLS handshake with shadow successful")

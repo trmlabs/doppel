@@ -89,6 +89,7 @@ All metrics use the `shadow_proxy_` prefix. The tables below cover the shared co
 |--------|-------------|
 | `shadow_proxy_tls_upgrades_total` | Successful TLS upgrades |
 | `shadow_proxy_tls_failures_total` | TLS handshake failures |
+| `shadow_proxy_shadow_tls_verify_failures_total` | (mysql) Shadow TLS handshakes rejected by certificate verification (shadow off for that client) |
 | `shadow_proxy_primary_up` | Primary cluster reachable (1=up, 0=down) |
 | `shadow_proxy_shadow_up` | Shadow cluster reachable (1=up, 0=down) |
 | `shadow_proxy_queue_drops_total` | Queries dropped due to full shadow queue |
@@ -221,7 +222,9 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 | `PRIMARY_TLS_SERVER_NAME` | Name verified against the primary cert (both protocols). Empty = `PRIMARY_HOST`. | `""` |
 | `PRIMARY_TLS_INSECURE_SKIP_VERIFY` | Skip primary cert verification (dev only, both protocols). | `false` |
 | `SHADOW_TLS_ENABLED` | Enable TLS for shadow connections | `false` |
-| `SHADOW_TLS_INSECURE` | Skip cert verification (dev only — logs WARNING on startup) | `false` |
+| `SHADOW_TLS_INSECURE` | Skip cert verification (dev only — logs WARNING on startup). Verification is on unless this is `true`. In MySQL mode it cannot be combined with `SHADOW_TLS_CA_FILE` / `SHADOW_TLS_SERVER_NAME` (startup fails). | `false` |
+| `SHADOW_TLS_CA_FILE` | (mysql) PEM bundle for verifying the shadow cert. Empty = system roots. | `""` |
+| `SHADOW_TLS_SERVER_NAME` | (mysql) Name verified against the shadow cert. Empty = `SHADOW_HOST`. | `""` |
 
 ### Shadow queue & worker
 

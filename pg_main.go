@@ -38,6 +38,9 @@ func runPostgresProxy(config *Config) {
 	if config.ShadowHost != "" {
 		log.Printf("  Shadow:             %s:%s (tls=%v)", config.ShadowHost, config.ShadowPort, config.ShadowTLSEnabled)
 	}
+	if msg := pgShadowTLSSettingsWarning(config); msg != "" {
+		log.Print(msg)
+	}
 	log.Printf("  Query Log GCS Bucket: %s", config.QueryLogGCSBucket)
 	if config.QueryLogGCSBucket != "" {
 		log.Printf("  Query Log GCS Prefix:   %s", config.QueryLogGCSPrefix)
@@ -209,4 +212,14 @@ func runPostgresProxy(config *Config) {
 		cancel()
 		log.Fatal(err) //nolint:gocritic // cancel() called explicitly above
 	}
+}
+
+// pgShadowTLSSettingsWarning returns a startup warning when MySQL-only shadow TLS
+// settings are set in pgwire mode, or "" when there is nothing to warn about.
+func pgShadowTLSSettingsWarning(config *Config) string {
+	if config.ShadowTLSCAFile == "" && config.ShadowTLSServerName == "" {
+		return ""
+	}
+	return "WARNING: SHADOW_TLS_CA_FILE and SHADOW_TLS_SERVER_NAME have no effect in pgwire mode; " +
+		"the pgwire shadow connection does not use them"
 }
