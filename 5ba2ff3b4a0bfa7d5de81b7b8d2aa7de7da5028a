@@ -1,0 +1,39 @@
+CHANGELOG.md
+  s_1c98d1ff1ca43f::t_f0431957aaf7de 133-146
+README.md
+  s_1c98d1ff1ca43f::t_df38de47d720d4 64,149-150
+docs/POSTGRES.md
+  s_1c98d1ff1ca43f::t_4bce8b8f6f167d 13
+docs/STARROCKS.md
+  s_1c98d1ff1ca43f::t_d4a6ce7fbad5e5 186
+docs/usage-patterns.md
+  s_1c98d1ff1ca43f::t_c31f14c08f154e 97-98,206
+mirror_loop_edges_test.go
+  s_1c98d1ff1ca43f::t_b099fb0354756d 6,337-338,358-363
+mysql_protocol.go
+  s_1c98d1ff1ca43f::t_3f28989a0d3479 366-368,439,549,555-557,561-604
+pg_protocol.go
+  s_1c98d1ff1ca43f::t_27cf6070673f54 295-334
+pg_shadow_worker.go
+  s_1c98d1ff1ca43f::t_de69c30b3d2b4c 230,243-245,255-261
+shadow_server_error_test.go
+  s_1c98d1ff1ca43f::t_17c68c582ebfc0 1-550
+shadow_worker.go
+  s_1c98d1ff1ca43f::t_b4c17cdabc1c0a 12,335-348
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "5ba2ff3b4a0bfa7d5de81b7b8d2aa7de7da5028a",
+  "prompts": {},
+  "sessions": {
+    "s_1c98d1ff1ca43f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7c02fba2-176d-4276-84a4-203be49fb64b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
