@@ -183,7 +183,7 @@ This eliminates the need for timeout-based response detection, ensuring accurate
 | `shadow_proxy_mysql_commands_total` | MySQL commands by type (labels: `target`, `command=COM_QUERY\|COM_STMT_EXECUTE\|...`) |
 | `shadow_proxy_mysql_packets_total` | Total MySQL packets processed (labels: `target=primary\|shadow`) |
 
-These metrics provide accurate query counting by tracking actual MySQL protocol commands rather than TCP operations. The shared `shadow_proxy_*` metrics (query duration, errors, bytes, etc.) documented in the [README](../README.md#metrics) apply to the MySQL path with `target="primary"` and `target="shadow"`.
+These metrics provide accurate query counting by tracking actual MySQL protocol commands rather than TCP operations. The shared `shadow_proxy_*` metrics (query duration, errors, bytes, etc.) documented in the [README](../README.md#metrics) apply to the MySQL path with `target="primary"` and `target="shadow"`. An ERR packet from the shadow (as the whole response, after rows, or in a later result set) counts as one shadow error for `COM_QUERY`, `COM_STMT_PREPARE` and `COM_STMT_EXECUTE`, and is logged with `success=false`, its error code, SQLSTATE and message for every command; the shadow connection is kept.
 
 ## Local testing
 

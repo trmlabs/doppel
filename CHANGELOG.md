@@ -130,6 +130,24 @@ stall, and from this release that also happens while the shadow is unavailable.
   existing deployments, and the next tag will publish to `ghcr.io/trmlabs/doppel`.
 - Docs refreshed for the multi-protocol scope (README, `docs/POSTGRES.md`).
 
+### Fixed
+
+- Shadow SQL errors were recorded as successes. A MySQL ERR packet (as the whole
+  response, after rows, or in a later result set of a multi-statement query) or a
+  pgwire ErrorResponse on the shadow now increments
+  `shadow_proxy_query_errors_total{target="shadow"}` once per command and writes a
+  query-log row with `success=false` and the server's code, SQLSTATE and message
+  (message cut to at most 512 bytes). On the MySQL path only the commands counted
+  in `shadow_proxy_queries_total` (`COM_QUERY`, `COM_STMT_PREPARE`,
+  `COM_STMT_EXECUTE`) are counted; an ERR to another command (e.g. `COM_INIT_DB`)
+  is logged but not counted, and MySQL shadow read errors and timeouts are still
+  logged but not counted. A pgwire FATAL ErrorResponse followed by a close is
+  logged with the server's error rather than EOF, and the severity is taken from
+  the non-localized `V` field when present. The shadow connection is kept after an
+  ERR or ErrorResponse. The primary path is unchanged. Expect the shadow error
+  rate to rise after the upgrade wherever the shadow rejects queries the primary
+  accepts.
+
 ### Added
 
 - Postgres / pgwire proxy mode (`PROTOCOL=postgres`).

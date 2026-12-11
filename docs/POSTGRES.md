@@ -10,7 +10,7 @@ A pgwire-aware TCP proxy that:
 - Opens a TCP connection to a single primary AlloyDB / Postgres backend.
 - Forwards the startup/auth handshake transparently — no auth termination.
 - Inspects each frontend message (`Query`, `Parse`, `Bind`, `Execute`, …), times the request/response round-trip, and emits per-query Prometheus metrics + an optional GCS log entry.
-- Mirrors each frontend frame asynchronously to a configured shadow backend (`PgShadowWorker`), with the same filter / sampling controls as the MySQL path. Per-query duration, errors, and bytes are recorded under `target="shadow"` for direct comparison against `target="primary"`.
+- Mirrors each frontend frame asynchronously to a configured shadow backend (`PgShadowWorker`), with the same filter / sampling controls as the MySQL path. Per-query duration, errors, and bytes are recorded under `target="shadow"`. Duration and bytes compare directly against `target="primary"`; errors do not, because a primary SQL error is relayed and not counted. An ErrorResponse from the shadow counts as one shadow error per ReadyForQuery cycle and is logged with `success=false`, its SQLSTATE and message; the shadow connection is kept.
 - Falls back to plain bidirectional `io.Copy` if the connection enters COPY mode (`CopyInResponse` / `CopyOutResponse`), sacrificing per-query timing for that connection.
 
 ### TLS

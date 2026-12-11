@@ -94,6 +94,8 @@ WHERE year = '2026' AND month = '03' AND day = '15'
 GROUP BY target;
 ```
 
+Shadow rows log SQL errors returned by the shadow as failures. A primary SQL error is relayed to the client and logged with `success=true`, so a primary row shows only that no I/O error was recorded. The two rates are not comparable: shadow failures whose primary row (joined on `query_id`) has `success=true` bound the shadow-only SQL failures from above but cannot isolate them, because the primary may have rejected the same query.
+
 ### 5. Analyze Filtered Queries
 
 When [shadow query filtering](../README.md#shadow-query-filtering-selective-mirroring) is enabled, filtered queries are logged with `filtered=true` and a `filter_reason`. This lets you audit exactly what the filter is doing.
@@ -201,7 +203,7 @@ The proxy exposes Prometheus metrics at `/metrics` (default port 9090). Key metr
 
 - `shadow_proxy_query_duration_seconds{target="primary|shadow"}` -- latency histograms
 - `shadow_proxy_queries_total{target="primary|shadow"}` -- query counts
-- `shadow_proxy_query_errors_total{target="primary|shadow"}` -- error counts
+- `shadow_proxy_query_errors_total{target="primary|shadow"}` -- error counts. MySQL shadow: write failures and SQL errors (ERR) for counted commands; read errors and timeouts are logged with `success=false` but not counted here (timeouts are in `shadow_proxy_read_timeouts_total`). pgwire shadow: write failures, read errors and ErrorResponse. Primary: I/O errors only
 - `shadow_proxy_shadow_filtered_total{reason="sql_operation|pattern|sampling"}` -- queries filtered from shadow
 
 ### Filtering Metrics

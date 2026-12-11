@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -333,7 +334,8 @@ func TestMirrorLoopErrAfterRows(t *testing.T) {
 }
 
 // TestReadFullResponseErrAfterRows covers the shadow-side reader: an ERR after
-// rows must end the response instead of waiting for an EOF.
+// rows must end the response instead of waiting for an EOF, and is returned as
+// a *MySQLServerError, also when it comes in a later result set.
 func TestReadFullResponseErrAfterRows(t *testing.T) {
 	for sql, pkts := range rowErrResponses() {
 		t.Run(sql, func(t *testing.T) {
@@ -353,8 +355,12 @@ func TestReadFullResponseErrAfterRows(t *testing.T) {
 			}()
 			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 			got, err := NewMySQLPacketReader(client).ReadFullResponse()
-			if err != nil {
-				t.Fatalf("ReadFullResponse: %v (an ERR after rows must end the response)", err)
+			var serverErr *MySQLServerError
+			if !errors.As(err, &serverErr) {
+				t.Fatalf("ReadFullResponse: %v, want *MySQLServerError (an ERR after rows must end the response)", err)
+			}
+			if serverErr.Code != 1300 || serverErr.SQLState != "HY000" || serverErr.Message != "Query execution was interrupted" {
+				t.Errorf("server error = %+v, want 1300 HY000", serverErr)
 			}
 			if got != want {
 				t.Errorf("ReadFullResponse read %d bytes, want %d", got, want)

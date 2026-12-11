@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -330,6 +331,20 @@ func (w *ShadowWorker) processRequest(req QueryRequest, reader *MySQLPacketReade
 		bytesRead, readErr = reader.ReadFullResponse()
 	}
 	duration := time.Since(shadowStart)
+
+	// An ERR packet is a failed query on a healthy connection: count and log
+	// it as an error, but keep the connection.
+	var serverErr *MySQLServerError
+	if errors.As(readErr, &serverErr) {
+		debugf(w.config, "ShadowWorker: shadow returned %q, query_preview=%q", serverErr.Error(), extractQueryPreview(req.Packet, 200))
+		if isQuery {
+			queryErrors.WithLabelValues("shadow").Inc()
+		}
+		bytesTotal.WithLabelValues("shadow", "received").Add(float64(bytesRead))
+		queryDuration.WithLabelValues("shadow").Observe(duration.Seconds())
+		w.logQueryExecution(req, int64(nWritten), bytesRead, duration, serverErr)
+		return
+	}
 
 	if readErr != nil {
 		if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {

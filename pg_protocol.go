@@ -292,3 +292,52 @@ func trimNullTerminator(b []byte) []byte {
 	}
 	return b
 }
+
+// PgServerError is a backend ErrorResponse. Unlike an I/O error, the server
+// still ends the cycle with ReadyForQuery, so the connection stays in sync.
+type PgServerError struct {
+	Severity string // V field (non-localized), else S; e.g. ERROR or FATAL
+	Code     string // C field, SQLSTATE
+	Message  string // M field
+}
+
+func (e *PgServerError) Error() string {
+	if e.Severity == "" {
+		return fmt.Sprintf("server %s: %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("server %s %s: %s", e.Severity, e.Code, e.Message)
+}
+
+// parsePgErrorResponse decodes an ErrorResponse ('E'). The body is a list of
+// [field type:1][value\0] entries ended by a single \0.
+func parsePgErrorResponse(p *PgPacket) *PgServerError {
+	e := &PgServerError{}
+	if p == nil || len(p.Payload) < 4 {
+		return e
+	}
+	body := p.Payload[4:]
+	var localized string
+	for len(body) > 0 && body[0] != 0 {
+		field := body[0]
+		end := indexNull(body[1:])
+		if end < 0 {
+			break
+		}
+		value := body[1 : 1+end]
+		body = body[2+end:]
+		switch field {
+		case 'S':
+			localized = truncateServerMessage(value)
+		case 'V': // non-localized severity, PostgreSQL 9.6+
+			e.Severity = truncateServerMessage(value)
+		case 'C':
+			e.Code = truncateServerMessage(value)
+		case 'M':
+			e.Message = truncateServerMessage(value)
+		}
+	}
+	if e.Severity == "" {
+		e.Severity = localized
+	}
+	return e
+}

@@ -227,6 +227,7 @@ func (w *PgShadowWorker) processFrame(frame pgShadowFrame) {
 
 	_ = w.conn.SetReadDeadline(time.Now().Add(w.config.ShadowReadTimeout))
 	var bytesRead int64
+	var serverErr *PgServerError // first ErrorResponse before ReadyForQuery
 	for {
 		msg, err := ReadMessage(w.conn)
 		if err != nil {
@@ -235,10 +236,20 @@ func (w *PgShadowWorker) processFrame(frame pgShadowFrame) {
 			}
 			queryErrors.WithLabelValues("shadow").Inc()
 			w.markDead()
-			w.logExecution(frame.req, int64(nWritten), bytesRead, time.Since(start), err)
+			// On any read error after an ErrorResponse (usually a FATAL
+			// then close), log the server's error; a timeout is still
+			// counted in its own metric above.
+			logErr := err
+			if serverErr != nil {
+				logErr = serverErr
+			}
+			w.logExecution(frame.req, int64(nWritten), bytesRead, time.Since(start), logErr)
 			return
 		}
 		bytesRead += int64(len(msg.Bytes()))
+		if msg.Type == pgBackendErrorResponse && serverErr == nil {
+			serverErr = parsePgErrorResponse(msg)
+		}
 		if msg.Type == pgBackendReadyForQuery {
 			break
 		}
@@ -248,6 +259,13 @@ func (w *PgShadowWorker) processFrame(frame pgShadowFrame) {
 	duration := time.Since(start)
 	bytesTotal.WithLabelValues("shadow", "received").Add(float64(bytesRead))
 	queryDuration.WithLabelValues("shadow").Observe(duration.Seconds())
+	if serverErr != nil {
+		// The cycle ended at ReadyForQuery, so the connection stays in sync.
+		queryErrors.WithLabelValues("shadow").Inc()
+		debugf(w.config, "PgShadowWorker: shadow returned %q", serverErr.Error())
+		w.logExecution(frame.req, int64(nWritten), bytesRead, duration, serverErr)
+		return
+	}
 	w.logExecution(frame.req, int64(nWritten), bytesRead, duration, nil)
 }
 

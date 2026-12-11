@@ -61,7 +61,7 @@ All metrics use the `shadow_proxy_` prefix. The tables below cover the shared co
 |--------|-------------|
 | `shadow_proxy_query_duration_seconds` | Query latency histogram (labels: `target=primary\|shadow`) |
 | `shadow_proxy_queries_total` | Total query count (labels: `target=primary\|shadow`) |
-| `shadow_proxy_query_errors_total` | Total error count (labels: `target=primary\|shadow`) |
+| `shadow_proxy_query_errors_total` | Total error count (labels: `target=primary\|shadow`). MySQL shadow: write failures and SQL errors (ERR packet) for the commands counted in `shadow_proxy_queries_total`, once per command; read errors and timeouts are logged with `success=false` but not counted here (timeouts are in `shadow_proxy_read_timeouts_total`). pgwire shadow: write failures, read errors and ErrorResponse (once per ReadyForQuery cycle). Primary: I/O errors only; a SQL error from the primary is relayed to the client and not counted |
 | `shadow_proxy_active_connections` | Current active connections |
 | `shadow_proxy_connections_total` | Total connections accepted |
 
@@ -146,8 +146,8 @@ The proxy can log per-query execution details to GCS for later analysis in BigQu
 | `duration_ms` | float | Execution time in milliseconds |
 | `bytes_sent` | int | Bytes sent to target |
 | `bytes_recv` | int | Bytes received from target |
-| `success` | bool | Whether execution succeeded |
-| `error` | string | Error message if failed |
+| `success` | bool | Whether execution succeeded. Shadow rows are also `false` when the shadow returns a SQL error; primary rows only on I/O errors |
+| `error` | string | Error message if failed; for a shadow SQL error, the server's code, SQLSTATE and message (message cut to at most 512 bytes) |
 | `client_addr` | string | Client IP address |
 | `filtered` | bool | True when the row represents a query filtered out of the shadow path |
 | `filter_reason` | string | Reason the query was filtered (`sql_operation`, `pattern`, `sampling`, `sticky_stmt`) |
