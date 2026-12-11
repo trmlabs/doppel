@@ -363,8 +363,9 @@ func (r *MySQLPacketReader) ReadFullResponse() (int64, error) {
 			return totalBytes, nil
 
 		case 0xFF: // ERR packet
-			// Single packet response, we're done (no more results after error)
-			return totalBytes, nil
+			// Single packet response, we're done (no more results after error).
+			// The response is fully consumed, so the connection stays usable.
+			return totalBytes, parseMySQLErrPacket(packet)
 
 		case 0xFB: // LOCAL INFILE request
 			// This is rare; for now just return (client would need to send file data)
@@ -435,7 +436,7 @@ func (r *MySQLPacketReader) ReadFullResponse() (int64, error) {
 					// An ERR ends the rows and the whole response (a text row
 					// never starts with 0xFF, which is not a valid length prefix).
 					if marker == 0xFF {
-						return totalBytes, nil
+						return totalBytes, parseMySQLErrPacket(pkt)
 					}
 				}
 			}
@@ -545,12 +546,61 @@ func (r *MySQLPacketReader) ReadAndForwardSimpleResponse(dest io.Writer) (int64,
 
 // ReadSimpleResponse reads and discards a single MySQL response packet.
 // Use this on the shadow side for commands that always return a single OK or ERR packet.
+// An ERR packet is returned as a *MySQLServerError.
 func (r *MySQLPacketReader) ReadSimpleResponse() (int64, error) {
 	packet, err := r.ReadPacket()
 	if err != nil {
 		return 0, err
 	}
+	if len(packet) >= 5 && packet[4] == 0xFF {
+		return int64(len(packet)), parseMySQLErrPacket(packet)
+	}
 	return int64(len(packet)), nil
+}
+
+// MySQLServerError is an ERR packet returned by the server. Unlike an I/O
+// error, the response was read in full and the connection is still in sync.
+type MySQLServerError struct {
+	Code     uint16
+	SQLState string // empty when the server omits it (pre-4.1 protocol)
+	Message  string
+}
+
+func (e *MySQLServerError) Error() string {
+	if e.SQLState != "" {
+		return fmt.Sprintf("server error %d (%s): %s", e.Code, e.SQLState, e.Message)
+	}
+	return fmt.Sprintf("server error %d: %s", e.Code, e.Message)
+}
+
+// parseMySQLErrPacket decodes an ERR packet including its 4-byte header:
+// 0xFF, error_code(2), then optionally '#' + sql_state(5), then the message.
+func parseMySQLErrPacket(packet []byte) *MySQLServerError {
+	e := &MySQLServerError{}
+	if len(packet) < 7 {
+		return e
+	}
+	e.Code = uint16(packet[5]) | uint16(packet[6])<<8
+	rest := packet[7:]
+	if len(rest) >= 6 && rest[0] == '#' {
+		e.SQLState = string(rest[1:6])
+		rest = rest[6:]
+	}
+	e.Message = truncateServerMessage(rest)
+	return e
+}
+
+// maxServerErrorMessage caps a server error message kept for logs.
+const maxServerErrorMessage = 512
+
+// truncateServerMessage returns b as a string of at most maxServerErrorMessage
+// bytes including the "..." marker, dropping any rune the cut leaves incomplete.
+func truncateServerMessage(b []byte) string {
+	if len(b) <= maxServerErrorMessage {
+		return string(b)
+	}
+	const marker = "..."
+	return strings.ToValidUTF8(string(b[:maxServerErrorMessage-len(marker)]), "") + marker
 }
 
 // ReadAndForwardResponse reads a complete MySQL response and forwards each packet
