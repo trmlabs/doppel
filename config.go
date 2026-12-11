@@ -44,6 +44,7 @@ type Config struct {
 	ShadowReadTimeout          time.Duration
 	ShadowDrainTimeout         time.Duration // Timeout for draining queue on connection close
 	ShadowResponseDrainTimeout time.Duration // Timeout for draining response after each query (should be short)
+	ShadowHandshakeTimeout     time.Duration // Deadline for background shadow dial + auth (MySQL). 0 uses the default; negative is rejected
 	// Shadow TLS configuration (proxy as client)
 	ShadowTLSEnabled  bool // Enable TLS for shadow connections
 	ShadowTLSInsecure bool // Skip certificate verification (for self-signed certs)
@@ -124,6 +125,7 @@ func loadConfig() *Config {
 		ShadowReadTimeout:          time.Duration(getEnvInt("SHADOW_READ_TIMEOUT_SECONDS", 30)) * time.Second,
 		ShadowDrainTimeout:         time.Duration(getEnvInt("SHADOW_DRAIN_TIMEOUT_MS", 60000)) * time.Millisecond,        // 60s for connection close drain
 		ShadowResponseDrainTimeout: time.Duration(getEnvInt("SHADOW_RESPONSE_DRAIN_TIMEOUT_MS", 100)) * time.Millisecond, // 100ms for per-query response drain
+		ShadowHandshakeTimeout:     time.Duration(getEnvInt("SHADOW_HANDSHAKE_TIMEOUT_MS", 5000)) * time.Millisecond,
 		// Shadow TLS configuration (proxy as client to shadow)
 		ShadowTLSEnabled:  shadowTLSEnabled,
 		ShadowTLSInsecure: shadowTLSInsecure,

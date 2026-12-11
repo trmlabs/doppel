@@ -1,10 +1,13 @@
 // shadow_worker.go — ShadowWorker manages a single shadow connection per client.
 // Each client gets exactly one shadow connection with a bounded queue for
-// back-pressure. The worker goroutine processes queries asynchronously and
-// supports graceful draining on client disconnect.
+// back-pressure. The connection is set up in the background so the client is
+// never held up by the shadow; requests queue until it is ready. The worker
+// goroutine processes queries asynchronously and supports graceful draining on
+// client disconnect.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log"
@@ -13,15 +16,20 @@ import (
 	"time"
 )
 
+// defaultShadowHandshakeTimeout applies when Config.ShadowHandshakeTimeout is 0.
+const defaultShadowHandshakeTimeout = 5 * time.Second
+
 // ShadowWorker manages a single shadow connection with a queue for a client.
 // Each client gets exactly one shadow connection, with a bounded queue for backpressure.
 // This ensures N clients = N shadow connections (1:1 ratio).
 type ShadowWorker struct {
-	conn       net.Conn
+	conn       net.Conn          // set by the worker goroutine once setup succeeds
 	queue      chan QueryRequest // Bounded queue for query requests with metadata
 	closeCh    chan struct{}     // Signals worker to stop immediately
 	drainCh    chan struct{}     // Signals worker to drain queue then stop
 	doneCh     chan struct{}     // Signals worker has finished
+	initCtx    context.Context   // cancelled on forced close to abort shadow setup
+	cancelInit context.CancelFunc
 	config     *Config
 	shadowAddr string
 	tlsConfig  *tls.Config
@@ -30,17 +38,21 @@ type ShadowWorker struct {
 	wg         sync.WaitGroup
 	mu         sync.Mutex
 	closed     bool
+	dead       bool // shadow setup failed: Send drops everything
 }
 
 // NewShadowWorker creates a new shadow worker with a single connection and queue.
 // The authFunc is called to establish and authenticate the connection.
 // The logger is optional - if nil, query logging is disabled.
 func NewShadowWorker(config *Config, shadowAddr string, tlsConfig *tls.Config, authFunc func(net.Conn) (net.Conn, error), logger *QueryLogger) *ShadowWorker {
+	initCtx, cancelInit := context.WithCancel(context.Background())
 	return &ShadowWorker{
 		queue:      make(chan QueryRequest, config.ShadowQueueSize),
 		closeCh:    make(chan struct{}),
 		drainCh:    make(chan struct{}),
 		doneCh:     make(chan struct{}),
+		initCtx:    initCtx,
+		cancelInit: cancelInit,
 		config:     config,
 		shadowAddr: shadowAddr,
 		tlsConfig:  tlsConfig,
@@ -49,49 +61,113 @@ func NewShadowWorker(config *Config, shadowAddr string, tlsConfig *tls.Config, a
 	}
 }
 
-// Initialize establishes the shadow connection and starts the worker goroutine.
-func (w *ShadowWorker) Initialize() error {
-	// Always start with plain TCP - MySQL uses STARTTLS (upgrade during handshake)
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.Dial("tcp", w.shadowAddr)
-	if err != nil {
-		return fmt.Errorf("failed to dial shadow: %w", err)
-	}
-
-	// Authenticate with shadow (may upgrade to TLS during handshake)
-	conn := rawConn
-	if w.authFunc != nil {
-		conn, err = w.authFunc(rawConn)
-		if err != nil {
-			rawConn.Close()
-			return fmt.Errorf("failed to authenticate with shadow: %w", err)
-		}
-	}
-
-	w.conn = conn
-
-	// Start the worker goroutine
-	w.wg.Add(1)
-	go w.worker()
-
-	// Register worker for accurate queue depth tracking
+// Start registers the worker and starts its goroutine, which sets up the shadow
+// connection and then processes the queue. It returns at once: Send accepts
+// requests while setup is in progress, and they are processed in order once the
+// shadow is ready. If setup fails, queued and later requests are dropped.
+func (w *ShadowWorker) Start() {
 	workerRegistryMu.Lock()
 	workerRegistry[w] = struct{}{}
 	workerRegistryMu.Unlock()
 
-	log.Printf("ShadowWorker: initialized with 1 connection (queue_size=%d)", w.config.ShadowQueueSize)
-	return nil
+	w.wg.Add(1)
+	go w.worker()
+}
+
+// handshakeTimeout returns the deadline for shadow dial + auth.
+func (w *ShadowWorker) handshakeTimeout() time.Duration {
+	if w.config.ShadowHandshakeTimeout > 0 {
+		return w.config.ShadowHandshakeTimeout
+	}
+	return defaultShadowHandshakeTimeout
+}
+
+// connect dials and authenticates the shadow under one deadline, so a shadow
+// that accepts TCP but never answers cannot hold the worker for long. Cancelling
+// ctx aborts the dial or the auth exchange.
+func (w *ShadowWorker) connect(ctx context.Context) (net.Conn, error) {
+	timeout := w.handshakeTimeout()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Always start with plain TCP - MySQL uses STARTTLS (upgrade during handshake)
+	var dialer net.Dialer
+	rawConn, err := dialer.DialContext(ctx, "tcp", w.shadowAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to dial shadow (timeout %v): %w", timeout, err)
+	}
+
+	// The deadline on the raw conn also bounds reads and writes made through a
+	// TLS wrapper. Expiry or cancellation of ctx forces it into the past.
+	deadline, _ := ctx.Deadline()
+	if err := rawConn.SetDeadline(deadline); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("failed to set shadow handshake deadline: %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = rawConn.SetDeadline(time.Now()) })
+
+	conn := rawConn
+	if w.authFunc != nil {
+		conn, err = w.authFunc(rawConn)
+	}
+	stop()
+	if err == nil {
+		// Reject an auth that finished after the deadline or a cancel, whether or
+		// not the callback above has run yet.
+		err = ctx.Err()
+	}
+	if err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("failed to authenticate with shadow (timeout %v): %w", timeout, err)
+	}
+	if err := rawConn.SetDeadline(time.Time{}); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("failed to clear shadow handshake deadline: %w", err)
+	}
+	return conn, nil
+}
+
+// markDead stops Send from queueing and discards what is already queued.
+func (w *ShadowWorker) markDead() {
+	w.mu.Lock()
+	w.dead = true
+	w.mu.Unlock()
+	for {
+		select {
+		case <-w.queue:
+			shadowDropped.WithLabelValues("init_failed").Inc()
+		default:
+			return
+		}
+	}
+}
+
+// dropIfUnavailable drops one request if the worker will refuse every request
+// (setup failed, or closed), counting the drop the way Send would, and reports
+// whether it did. Call it once per request, only to skip copying a packet that
+// cannot be queued; Send remains the race-safe gate for everything else.
+func (w *ShadowWorker) dropIfUnavailable() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dead && !w.closed {
+		shadowDropped.WithLabelValues("init_failed").Inc()
+	}
+	return w.dead || w.closed
 }
 
 // Send queues a query request to be sent to the shadow cluster.
-// This is non-blocking - if the queue is full, the request is dropped and false is returned.
+// This is non-blocking - if the queue is full, or shadow setup failed, the
+// request is dropped and false is returned.
 func (w *ShadowWorker) Send(req QueryRequest) bool {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.closed {
-		w.mu.Unlock()
 		return false
 	}
-	w.mu.Unlock()
+	if w.dead {
+		shadowDropped.WithLabelValues("init_failed").Inc()
+		return false
+	}
 
 	select {
 	case w.queue <- req:
@@ -105,6 +181,9 @@ func (w *ShadowWorker) Send(req QueryRequest) bool {
 }
 
 // Close gracefully shuts down the worker, draining any pending packets first.
+// If shadow setup is still running, the drain includes waiting for it, so a
+// short session is still mirrored. The wait is bounded by the shorter of the
+// handshake timeout and the drain timeout; a drain timeout cancels the setup.
 func (w *ShadowWorker) Close() {
 	w.mu.Lock()
 	if w.closed {
@@ -130,11 +209,13 @@ func (w *ShadowWorker) Close() {
 		log.Printf("ShadowWorker: drain timeout after %v, forcing close", w.config.ShadowDrainTimeout)
 		shadowDrainTimeouts.Inc()
 		close(w.closeCh)
+		w.cancelInit()
 	}
 
 	// Wait for worker to fully exit BEFORE closing connection to prevent
 	// "use of closed network connection" errors during shutdown.
 	w.wg.Wait()
+	w.cancelInit()
 
 	// Now safe to close the connection
 	if w.conn != nil {
@@ -142,10 +223,30 @@ func (w *ShadowWorker) Close() {
 	}
 }
 
-// worker is the goroutine that processes query requests from the queue.
+// worker is the goroutine that sets up the shadow connection and then
+// processes query requests from the queue.
 func (w *ShadowWorker) worker() {
 	defer w.wg.Done()
 	defer close(w.doneCh)
+
+	start := time.Now()
+	conn, err := w.connect(w.initCtx)
+	if err != nil {
+		if w.initCtx.Err() != nil {
+			log.Printf("ShadowWorker: setup abandoned on close after %v: %v", time.Since(start).Round(time.Millisecond), err)
+		} else {
+			log.Printf("ShadowWorker: setup failed, client continues without shadow: %v", err)
+			connectionFailures.WithLabelValues("shadow").Inc()
+		}
+		connectionsWithoutShadow.Inc()
+		w.markDead()
+		return
+	}
+	w.mu.Lock()
+	w.conn = conn
+	w.mu.Unlock()
+	connectionsWithShadow.Inc()
+	log.Printf("ShadowWorker: initialized with 1 connection in %v (queue_size=%d)", time.Since(start).Round(time.Millisecond), w.config.ShadowQueueSize)
 
 	// Create a MySQL packet reader for protocol-aware response parsing
 	reader := NewMySQLPacketReader(w.conn)

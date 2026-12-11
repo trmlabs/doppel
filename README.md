@@ -93,7 +93,7 @@ All metrics use the `shadow_proxy_` prefix. The tables below cover the shared co
 | `shadow_proxy_shadow_up` | Shadow cluster reachable (1=up, 0=down) |
 | `shadow_proxy_queue_drops_total` | Queries dropped due to full shadow queue |
 | `shadow_proxy_queue_depth` | Current queue depth (sum across all workers) |
-| `shadow_proxy_shadow_dropped_total` | Queries dropped before reaching the shadow (labels: `reason=conn_dead\|...`) |
+| `shadow_proxy_shadow_dropped_total` | Queries dropped before reaching the shadow (labels: `reason=conn_dead\|init_failed\|...`) |
 
 ## Query logging (GCS → BigQuery)
 
@@ -231,6 +231,7 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 | `SHADOW_READ_TIMEOUT_SECONDS` | Timeout waiting for shadow response | `30` |
 | `SHADOW_DRAIN_TIMEOUT_MS` | Timeout for draining queue on client disconnect | `60000` |
 | `SHADOW_RESPONSE_DRAIN_TIMEOUT_MS` | Per-read timeout when draining shadow response | `100` |
+| `SHADOW_HANDSHAKE_TIMEOUT_MS` | (mysql) Deadline for the shadow dial + TLS + auth, which runs in the background so the client never waits for it (it also replaces the dial's former fixed 10 s timeout). Commands issued meanwhile queue up to `SHADOW_QUEUE_SIZE`. On expiry that client continues without shadow. `0` uses the default (unlike `MYSQL_HANDSHAKE_TIMEOUT_MS`, it cannot be disabled); negative fails startup. | `5000` |
 
 ### Query logging
 
@@ -275,7 +276,12 @@ SHADOW_SAMPLE_RATE=0.1
 
 **Metrics**: `shadow_proxy_shadow_filtered_total{reason="sql_operation|pattern|sampling|sticky_stmt"}`.
 
-**GCS logging**: when query logging is enabled, filtered queries are logged with `target=shadow`, `filtered=true`, and `filter_reason` so every primary entry has a corresponding shadow entry for BigQuery correlation analysis.
+**GCS logging**: when query logging is enabled, filtered queries are logged with `target=shadow`, `filtered=true`, and `filter_reason`, so a primary entry for a command that was accepted for, or filtered from, the shadow usually has a matching shadow entry for BigQuery correlation analysis. Pairing is best effort; expect unmatched rows in these cases:
+
+- Commands dropped before reaching the shadow (queue full, or the client's shadow setup failed: `shadow_proxy_queue_drops_total`, `shadow_proxy_shadow_dropped_total`) have primary entries only.
+- When the shadow drain times out, the forced close abandons commands still queued, which then have no shadow entry.
+- The query logger drops entries when its buffer is full (`shadow_proxy_query_logger_entries_total{status="dropped"}`), on either side.
+- With filtering enabled, filtered commands are logged as `target=shadow`, `filtered=true` before the shadow availability check, so a client whose shadow setup failed still produces those filtered shadow rows alongside primary-only rows for its other commands.
 
 ## Development
 

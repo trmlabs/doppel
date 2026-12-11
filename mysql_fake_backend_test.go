@@ -117,8 +117,10 @@ type fakeMySQLBackend struct {
 	stallAfterAuth       bool        // read the auth packet, then never answer
 	silentGreeting       bool        // accept the connection, never send a greeting
 	authDelay            time.Duration
-	authSteps            []authStep // scripted replies to the auth packet, sent before the OK
-	deprecateEOF         bool       // advertise CLIENT_DEPRECATE_EOF in the greeting
+	authGate             <-chan struct{} // non-nil: hold the auth reply until closed
+	greetGate            <-chan struct{} // non-nil: hold the greeting until closed
+	authSteps            []authStep      // scripted replies to the auth packet, sent before the OK
+	deprecateEOF         bool            // advertise CLIENT_DEPRECATE_EOF in the greeting
 	greetingOverride     []byte
 	onCommand            func(conn net.Conn, pkt []byte) bool
 
@@ -209,6 +211,9 @@ func (b *fakeMySQLBackend) handle(conn net.Conn) {
 		_, _ = io.Copy(io.Discard, conn)
 		return
 	}
+	if b.greetGate != nil {
+		<-b.greetGate
+	}
 	greeting := b.greeting()
 	if b.greetingOverride != nil {
 		greeting = b.greetingOverride
@@ -242,6 +247,9 @@ func (b *fakeMySQLBackend) handle(conn net.Conn) {
 	if b.stallAfterAuth {
 		_, _ = io.Copy(io.Discard, conn)
 		return
+	}
+	if b.authGate != nil {
+		<-b.authGate
 	}
 	time.Sleep(b.authDelay)
 

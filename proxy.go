@@ -12,7 +12,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"sync"
 	"time"
 )
 
@@ -31,6 +30,9 @@ type TCPProxy struct {
 func NewTCPProxy(config *Config) (*TCPProxy, error) {
 	if config.MySQLHandshakeTimeout < 0 {
 		return nil, fmt.Errorf("MYSQL_HANDSHAKE_TIMEOUT_MS must be >= 0 (0 disables the deadline), got %d", config.MySQLHandshakeTimeout.Milliseconds())
+	}
+	if config.ShadowHandshakeTimeout < 0 {
+		return nil, fmt.Errorf("SHADOW_HANDSHAKE_TIMEOUT_MS must be >= 0 (0 uses the default), got %d", config.ShadowHandshakeTimeout.Milliseconds())
 	}
 	proxy := &TCPProxy{
 		config:      config,
@@ -125,27 +127,20 @@ func (p *TCPProxy) handleConnection(clientConn net.Conn, logger *QueryLogger) {
 	defer primaryConn.Close()
 	debugf(p.config, "handleConnection: handshake complete")
 
-	// Create shadow worker (single connection per client)
-	debugf(p.config, "handleConnection: creating shadow worker (queue_size=%d)...", p.config.ShadowQueueSize)
-
+	// One shadow worker per client. Its connection is set up in the background so a
+	// slow or unreachable shadow never delays the client; commands queue until the
+	// shadow is ready and are dropped if setup fails.
 	shadowWorker := NewShadowWorker(p.config, p.shadowAddr, p.shadowTLSConfig, p.authenticateWithShadow, logger)
-	if err := shadowWorker.Initialize(); err != nil {
-		log.Printf("Failed to initialize shadow worker (continuing without): %v", err)
-		connectionFailures.WithLabelValues("shadow").Inc()
-		connectionsWithoutShadow.Inc()
-		p.proxyWithoutShadow(clientConn, primaryConn)
-		return
-	}
+	shadowWorker.Start()
 	defer shadowWorker.Close()
 
-	debugf(p.config, "handleConnection: shadow worker initialized, starting mirrored proxy")
-
-	// Track successful shadow connection
-	connectionsWithShadow.Inc()
-
-	// Proxy with worker-based mirroring
 	p.proxyWithMirrorWorker(clientConn, primaryConn, shadowWorker, logger)
 	debugf(p.config, "handleConnection: proxy session ended")
+
+	// Release the primary and client before the deferred shadow drain, which can
+	// wait for shadow setup and queued commands. The deferred Closes are no-ops.
+	_ = primaryConn.Close()
+	_ = clientConn.Close()
 }
 
 // maxAuthRounds bounds the auth exchange (auth switch, auth-more-data) so a
@@ -542,26 +537,6 @@ func (p *TCPProxy) authenticateWithShadow(shadowConn net.Conn) (net.Conn, error)
 	return authConn, nil
 }
 
-// proxyWithoutShadow does simple bidirectional proxy when shadow is unavailable
-func (p *TCPProxy) proxyWithoutShadow(client, primary net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Client -> Primary
-	go func() {
-		defer wg.Done()
-		io.Copy(primary, client)
-	}()
-
-	// Primary -> Client
-	go func() {
-		defer wg.Done()
-		io.Copy(client, primary)
-	}()
-
-	wg.Wait()
-}
-
 // proxyWithMirrorWorker proxies to primary and mirrors to shadow using a ShadowWorker.
 // Each client gets exactly one shadow connection with a bounded queue for backpressure.
 // IMPORTANT: This function reads complete MySQL packets and uses protocol-aware response
@@ -639,11 +614,14 @@ func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker 
 			if p.queryFilter != nil {
 				allowed, filterReason = p.queryFilter.Allow(req)
 			}
-			if !allowed {
+			switch {
+			case !allowed:
 				shadowFilteredTotal.WithLabelValues(filterReason).Inc()
 				debugf(p.config, "Query filtered from shadow (%s): %s %s", filterReason, req.Command, extractQueryPreview(packet, 100))
 				p.logFilteredShadow(logger, req, filterReason)
-			} else {
+			case shadowWorker.dropIfUnavailable():
+				debugf(p.config, "Shadow unavailable (setup failed or worker closed), dropping mirrored command: %s", getMySQLCommandName(cmd))
+			default:
 				shadowReq := QueryRequest{
 					ID:         req.ID, // Same ID for correlation!
 					Packet:     make([]byte, len(packet)),
@@ -656,7 +634,7 @@ func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker 
 				copy(shadowReq.Packet, packet)
 
 				if !shadowWorker.Send(shadowReq) {
-					debugf(p.config, "Shadow queue full, dropping mirrored command: %s", getMySQLCommandName(cmd))
+					debugf(p.config, "Shadow worker did not accept mirrored command (queue full, setup failed or closed): %s", getMySQLCommandName(cmd))
 				}
 			}
 		}
@@ -724,8 +702,8 @@ func (p *TCPProxy) logPrimaryExecution(logger *QueryLogger, req QueryRequest, by
 }
 
 // logFilteredShadow logs a shadow entry for a query that was filtered (not mirrored).
-// This ensures every primary log entry has a corresponding shadow entry in GCS,
-// making it easy to identify filtered queries in BigQuery analysis.
+// Best effort: it lets most primary entries pair with a shadow entry in GCS
+// (see README "GCS logging" for the unmatched cases).
 func (p *TCPProxy) logFilteredShadow(logger *QueryLogger, req QueryRequest, filterReason string) {
 	if logger == nil {
 		return
