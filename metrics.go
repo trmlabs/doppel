@@ -50,6 +50,12 @@ var (
 			Help: "Total number of TLS handshake failures",
 		},
 	)
+	shadowTLSVerifyFailures = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "shadow_proxy_shadow_tls_verify_failures_total",
+			Help: "Shadow TLS handshakes rejected by certificate verification (shadow disabled for that client)",
+		},
+	)
 	primaryUp = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "shadow_proxy_primary_up",
@@ -221,6 +227,7 @@ func init() {
 	prometheus.MustRegister(activeConnections)
 	prometheus.MustRegister(tlsUpgrades)
 	prometheus.MustRegister(tlsFailures)
+	prometheus.MustRegister(shadowTLSVerifyFailures)
 	prometheus.MustRegister(primaryUp)
 	prometheus.MustRegister(shadowUp)
 	prometheus.MustRegister(shadowQueueDrops)

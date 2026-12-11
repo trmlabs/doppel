@@ -46,8 +46,10 @@ type Config struct {
 	ShadowResponseDrainTimeout time.Duration // Timeout for draining response after each query (should be short)
 	ShadowHandshakeTimeout     time.Duration // Deadline for background shadow dial + auth (MySQL). 0 uses the default; negative is rejected
 	// Shadow TLS configuration (proxy as client)
-	ShadowTLSEnabled  bool // Enable TLS for shadow connections
-	ShadowTLSInsecure bool // Skip certificate verification (for self-signed certs)
+	ShadowTLSEnabled    bool   // Enable TLS for shadow connections
+	ShadowTLSInsecure   bool   // Skip certificate verification (explicit opt-in; verification is the default)
+	ShadowTLSCAFile     string // PEM bundle for verifying the shadow cert (empty = system roots)
+	ShadowTLSServerName string // Name verified against the shadow cert (empty = ShadowHost)
 	// Query logging configuration (writes to GCS for BigQuery analysis)
 	QueryLogGCSBucket     string        // GCS bucket for query logs (empty = disabled)
 	QueryLogGCSPrefix     string        // Path prefix within bucket
@@ -127,8 +129,10 @@ func loadConfig() *Config {
 		ShadowResponseDrainTimeout: time.Duration(getEnvInt("SHADOW_RESPONSE_DRAIN_TIMEOUT_MS", 100)) * time.Millisecond, // 100ms for per-query response drain
 		ShadowHandshakeTimeout:     time.Duration(getEnvInt("SHADOW_HANDSHAKE_TIMEOUT_MS", 5000)) * time.Millisecond,
 		// Shadow TLS configuration (proxy as client to shadow)
-		ShadowTLSEnabled:  shadowTLSEnabled,
-		ShadowTLSInsecure: shadowTLSInsecure,
+		ShadowTLSEnabled:    shadowTLSEnabled,
+		ShadowTLSInsecure:   shadowTLSInsecure,
+		ShadowTLSCAFile:     getEnv("SHADOW_TLS_CA_FILE", ""),
+		ShadowTLSServerName: getEnv("SHADOW_TLS_SERVER_NAME", ""),
 		// Query logging configuration (writes to GCS for BigQuery analysis)
 		// Query logging uses Hive-style partitioning for efficient BigQuery queries
 		QueryLogGCSBucket:     getEnv("QUERY_LOG_GCS_BUCKET", ""), // Empty = disabled

@@ -50,6 +50,14 @@ func main() {
 	log.Printf("  Shadow TLS Enabled: %v", config.ShadowTLSEnabled)
 	if config.ShadowTLSEnabled {
 		log.Printf("  Shadow TLS Insecure: %v", config.ShadowTLSInsecure)
+		if !config.ShadowTLSInsecure {
+			log.Printf("  Shadow TLS CA File Set: %v", config.ShadowTLSCAFile != "")
+			serverName := config.ShadowTLSServerName
+			if serverName == "" {
+				serverName = config.ShadowHost + " (SHADOW_HOST)"
+			}
+			log.Printf("  Shadow TLS Server Name: %s", serverName)
+		}
 	}
 	log.Printf("  Query Log GCS Bucket: %s", config.QueryLogGCSBucket)
 	if config.QueryLogGCSBucket != "" {

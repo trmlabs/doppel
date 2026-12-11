@@ -112,6 +112,16 @@ When the primary requires TLS on every login, set `MYSQL_PRIMARY_TLS_ENABLED=tru
 - When the client leg and the primary leg differ in TLS, auth exchanges whose password form depends on the transport cannot be relayed: `caching_sha2_password` full authentication (AuthMoreData `0x04`, a cold server cache), `sha256_password`, `mysql_clear_password`, and a client auth packet whose plugin name is missing or not NUL-terminated. The proxy refuses them with an ERR and counts them in `shadow_proxy_tls_failures_total`. Fast auth (`0x03`) and `mysql_native_password` work on any combination. Connect the client with TLS when the primary leg uses TLS (and vice versa) if the primary uses these plugins.
 - `PRIMARY_TLS_ENABLED` is the pgwire flag and does not affect this path.
 
+### TLS to the shadow
+
+With `SHADOW_TLS_ENABLED=true` the proxy upgrades each shadow connection with an SSLRequest and verifies the shadow certificate:
+
+- Trust: `SHADOW_TLS_CA_FILE` (PEM bundle, needed for a private CA), else system roots.
+- Name: `SHADOW_TLS_SERVER_NAME`, else `SHADOW_HOST`. Set it when `SHADOW_HOST` is an IP or a name the cert does not cover.
+- A verification failure is logged at `ERROR` (at most one line per minute, with a count of the suppressed ones), counted per connection in `shadow_proxy_shadow_tls_verify_failures_total` (and `shadow_proxy_tls_failures_total`), and that client continues against the primary only (`shadow_proxy_connections_without_shadow_total`). Only the `ERROR` line is rate-limited: the per-connection "setup failed" line still appears once per affected connection, and the counters count every failure. No credentials are sent to an unverified shadow.
+- A `SHADOW_TLS_CA_FILE` that cannot be read or holds no PEM certificate (including an empty file) fails startup.
+- `SHADOW_TLS_INSECURE=true` skips verification (dev only). Setting it together with `SHADOW_TLS_CA_FILE` or `SHADOW_TLS_SERVER_NAME` fails startup.
+
 ### Shadow connection setup
 
 The shadow connection is dialed and authenticated in the background once the client's login completes; the client's commands go to the primary straight away. Commands mirrored before the shadow is ready wait in the per-client queue (`SHADOW_QUEUE_SIZE`) and reach the shadow in order once it is; commands that do not fit are dropped (`shadow_proxy_queue_drops_total`). If early session commands (`USE`, `SET`, `COM_STMT_PREPARE`) are dropped this way, the shadow runs later commands in a different session state, which shows up as false differences.

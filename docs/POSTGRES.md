@@ -75,6 +75,7 @@ TLS:
 | `PRIMARY_TLS_INSECURE_SKIP_VERIFY` | `false` | Dev only (self-signed). Must be `false` in production. |
 | `SHADOW_TLS_ENABLED` | `false` | TLS for the shadow hop (proxy → shadow backend). |
 | `SHADOW_TLS_INSECURE` | `false` | Skip cert verification on the shadow hop. Dev/staging only — startup logs a `WARNING` when set to `true`. |
+| `SHADOW_TLS_CA_FILE`, `SHADOW_TLS_SERVER_NAME` | `""` | MySQL mode only. No effect in pgwire mode (the shadow cert is verified against `SHADOW_HOST` with system roots); startup logs a `WARNING` when either is set. |
 
 Vault integration for secrets is a deployment concern — the proxy reads plain env vars. Wire `PRIMARY_PASSWORD` / `SHADOW_PASSWORD` from a Vault Agent sidecar or a Kubernetes secret synced from Vault.
 

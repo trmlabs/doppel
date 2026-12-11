@@ -41,19 +41,27 @@ func buildPrimaryTLSConfig(config *Config) (*tls.Config, error) {
 	if serverName == "" {
 		serverName = config.PrimaryHost
 	}
+	return buildClientTLSConfig("primary", serverName, config.PrimaryTLSCAFile, config.PrimaryTLSInsecureSkipVerify)
+}
+
+// buildClientTLSConfig builds a proxy-as-client TLS config that, unless insecure
+// is set, verifies the peer against serverName and caFile (empty = system
+// roots). role names the hop in errors. An unreadable or empty CA bundle is an
+// error, never a fallback.
+func buildClientTLSConfig(role, serverName, caFile string, insecure bool) (*tls.Config, error) {
 	tlsConf := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: config.PrimaryTLSInsecureSkipVerify, //nolint:gosec // dev opt-in only; docs warn prod
+		InsecureSkipVerify: insecure, //nolint:gosec // dev opt-in only; docs warn prod
 		ServerName:         serverName,
 	}
-	if config.PrimaryTLSCAFile != "" {
-		caPEM, err := os.ReadFile(config.PrimaryTLSCAFile)
+	if caFile != "" {
+		caPEM, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, fmt.Errorf("read primary CA file %s: %w", config.PrimaryTLSCAFile, err)
+			return nil, fmt.Errorf("read %s CA file %s: %w", role, caFile, err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, fmt.Errorf("primary CA file %s contained no usable certs", config.PrimaryTLSCAFile)
+			return nil, fmt.Errorf("%s CA file %s contained no usable certs", role, caFile)
 		}
 		tlsConf.RootCAs = pool
 	}

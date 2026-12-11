@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   TLS upgrade and auth. `0` uses the default; a negative value fails startup.
 - `shadow_proxy_shadow_dropped_total{reason="init_failed"}`: commands dropped
   because the client's shadow connection could not be set up.
+- `SHADOW_TLS_CA_FILE`: PEM bundle the shadow certificate is verified against
+  (empty = system roots).
+- `SHADOW_TLS_SERVER_NAME`: name verified against the shadow certificate
+  (empty = `SHADOW_HOST`).
+- `shadow_proxy_shadow_tls_verify_failures_total` (per connection) and an `ERROR` log
+  line, at most one per minute with a count of the suppressed ones, when the shadow
+  certificate fails verification. Only this line is rate-limited; the per-connection
+  "setup failed" line and the counter still record every failure.
 
 ### Fixed (MySQL path)
 
@@ -50,6 +58,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command. Rows of 16 MiB or more, which arrive split across wire packets, are
   relayed whole: a continuation packet is never read as an ERR or EOF, even when
   its first byte is 0xFF or 0xFE.
+- Shadow TLS with verification enabled (`SHADOW_TLS_INSECURE=false`) never worked:
+  the TLS config had no server name, so every handshake failed (logged per
+  connection as a shadow connection failure) and the proxy ran without a shadow.
+  Verification now uses `SHADOW_TLS_SERVER_NAME` (default `SHADOW_HOST`) and the new
+  `SHADOW_TLS_CA_FILE` (default system roots). Deployments with
+  `SHADOW_TLS_ENABLED=true` and `SHADOW_TLS_INSECURE` unset or `false` start
+  mirroring after the upgrade once the shadow certificate verifies: expect new load
+  on the shadow. Deployments with `SHADOW_TLS_INSECURE=true` are unchanged, unless
+  they also set `SHADOW_TLS_CA_FILE` or `SHADOW_TLS_SERVER_NAME`, which now fails
+  startup.
 
 ### Known edges (MySQL path)
 
@@ -139,6 +157,8 @@ stall, and from this release that also happens while the shadow is unavailable.
   - `test-pg-local.sh` smoke test exercising simple + extended-protocol queries.
   - Docs: `docs/POSTGRES.md` describing behavior, env vars, design tradeoffs,
     shadow filtering semantics, and a TLS-path CPU-profile breakdown.
+- Startup warning in pgwire mode when `SHADOW_TLS_CA_FILE` or `SHADOW_TLS_SERVER_NAME`
+  is set: they have no effect there.
 
 ## [1.0.0] - 2026-03-23
 
