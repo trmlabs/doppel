@@ -1,0 +1,21 @@
+go.mod
+  s_569d5d4ed62bad::t_654867fd232af9 52-53,55-57
+go.sum
+  s_569d5d4ed62bad::t_e2f76bd47d7011 121-124,127-132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "6f0e8605690b2538aa44843e8c2f49c9a02d3263",
+  "prompts": {},
+  "sessions": {
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
