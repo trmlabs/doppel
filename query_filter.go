@@ -226,9 +226,115 @@ func ExtractPrimarySQLOperation(queryText string) string {
 	return "UNKNOWN"
 }
 
-// splitStatements splits SQL text on semicolons, respecting quoted strings
-// and backtick-quoted identifiers (used by MySQL/StarRocks for identifiers).
+// splitStatements splits SQL text on semicolons outside quoted strings,
+// backtick-quoted identifiers and comments. Each comment becomes one space, so a
+// ';' or a quote inside a comment neither ends a statement nor opens a string.
+//
+// It skips only comments that MySQL, StarRocks and PostgreSQL all skip: "--"
+// followed by a space, a control character or the end of the text (MySQL's
+// rule), to the end of the line; and "/* ... */" up to the first "*/", hints
+// included. "#" stays SQL: StarRocks has no such comment and PostgreSQL uses it
+// as an operator. Text the dialects read differently (a MySQL executable comment
+// "/*!" or "/*M!", "/*" inside a block comment, which PostgreSQL nests, a
+// possible PostgreSQL dollar-quoted string, or an unterminated "/*") is split by
+// splitStatementsIgnoringComments instead.
 func splitStatements(query string) []string {
+	if statements, ok := splitStatementsSkippingComments(query); ok {
+		return statements
+	}
+	return splitStatementsIgnoringComments(query)
+}
+
+// splitStatementsSkippingComments is splitStatements' comment-aware pass. It
+// returns false when the text holds a construct listed on splitStatements.
+func splitStatementsSkippingComments(query string) ([]string, bool) {
+	var statements []string
+	var current strings.Builder
+	var quote byte // the open quote character, or 0 outside quotes
+	escaped := false
+
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+
+		if escaped {
+			current.WriteByte(c)
+			escaped = false
+			continue
+		}
+
+		if c == '\\' {
+			current.WriteByte(c)
+			escaped = true
+			continue
+		}
+
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			current.WriteByte(c)
+			continue
+		}
+
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+
+		case c == ';':
+			if stmt := strings.TrimSpace(current.String()); stmt != "" {
+				statements = append(statements, stmt)
+			}
+			current.Reset()
+			continue
+
+		case c == '-' && i+1 < len(query) && query[i+1] == '-' &&
+			(i+2 == len(query) || query[i+2] <= ' '):
+			end := strings.IndexAny(query[i+2:], "\r\n")
+			if end < 0 {
+				end = len(query) - (i + 2)
+			}
+			current.WriteByte(' ')
+			i += 2 + end - 1 // the line break itself is kept as whitespace
+			continue
+
+		case c == '/' && i+1 < len(query) && query[i+1] == '*':
+			body := query[i+2:]
+			if strings.HasPrefix(body, "!") || strings.HasPrefix(body, "M!") {
+				return nil, false
+			}
+			end := strings.Index(body, "*/")
+			// The body plus the '*' of "*/" catches "/*/*/", which PostgreSQL reads as nested.
+			if end < 0 || strings.Contains(body[:end+1], "/*") {
+				return nil, false
+			}
+			current.WriteByte(' ')
+			i += 2 + end + 1
+			continue
+
+		case c == '$' && i+1 < len(query) && isDollarQuoteTagStart(query[i+1]):
+			return nil, false
+		}
+
+		current.WriteByte(c)
+	}
+
+	if stmt := strings.TrimSpace(current.String()); stmt != "" {
+		statements = append(statements, stmt)
+	}
+
+	return statements, true
+}
+
+// isDollarQuoteTagStart reports whether c, right after a '$', can open a
+// PostgreSQL dollar-quoted string ("$$" or "$tag$"). "$1" is a parameter.
+func isDollarQuoteTagStart(c byte) bool {
+	return c == '$' || c == '_' || c >= 0x80 ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// splitStatementsIgnoringComments splits SQL text on semicolons, respecting
+// quoted strings and backtick-quoted identifiers but not comments.
+func splitStatementsIgnoringComments(query string) []string {
 	var statements []string
 	var current strings.Builder
 	inSingleQuote := false

@@ -487,3 +487,51 @@ func TestStickyByStmtName_CapResetsMap(t *testing.T) {
 		t.Fatalf("post-reset sticky reason = %q, want %q", reason, FilterReasonStickyStmt)
 	}
 }
+
+// TestShouldMirrorPgFrame_CommentsInQueryAndParse covers the shared statement
+// splitter on the pgwire path: a ';' or a quote inside a comment no longer
+// hides a read, and text with PostgreSQL's dollar quotes or nested comments is
+// split as before.
+func TestShouldMirrorPgFrame_CommentsInQueryAndParse(t *testing.T) {
+	f, err := NewQueryFilter(&Config{
+		ShadowFilterMode:          "include",
+		ShadowFilterSQLOperations: []string{"SELECT", "WITH"},
+		ShadowSampleRate:          1.0,
+	})
+	if err != nil {
+		t.Fatalf("NewQueryFilter: %v", err)
+	}
+	p := &PgProxy{config: &Config{}, queryFilter: f}
+
+	tests := []struct {
+		query   string
+		allowed bool
+	}{
+		{"/* lookup; it's cached */ SELECT * FROM t WHERE id = $1", true},
+		{"-- step 1; step 2\r\nWITH x AS (SELECT $1::int AS a) SELECT a FROM x", true},
+		{"/* it's */ SELECT 1; DELETE FROM t", false},
+		{"/* ; */ DELETE FROM t WHERE id = $1", false},
+		{"SELECT $$ -- $$; DELETE FROM t", false},
+		{"SELECT $tag$/*$tag$; DELETE FROM t -- */", false},
+		{"/* /* */ SELECT 1; DELETE FROM t */ SELECT 2", false},
+		{"/* /* ' */ SELECT 'x */ SELECT 1; DELETE FROM t", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			payload := binary.BigEndian.AppendUint32(nil, uint32(4+len(tt.query)+1))
+			query := &PgPacket{Type: pgMsgQuery, Payload: append(append(payload, tt.query...), 0)}
+			parse := buildParseFrame("s1", tt.query)
+			for _, msg := range []*PgPacket{query, parse} {
+				req := QueryRequest{Command: pgFrontendCommandName(msg.Type), QueryText: extractPgQueryText(msg)}
+				if req.QueryText != tt.query {
+					t.Fatalf("extractPgQueryText = %q, want %q", req.QueryText, tt.query)
+				}
+				allowed, reason := p.shouldMirrorPgFrame(msg, req, map[string]struct{}{})
+				if allowed != tt.allowed {
+					t.Errorf("%s: allowed = %v (%s), want %v", req.Command, allowed, reason, tt.allowed)
+				}
+			}
+		})
+	}
+}

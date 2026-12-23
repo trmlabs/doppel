@@ -121,7 +121,7 @@ The shadow worker honors the same `SHADOW_FILTER_MODE` / `SHADOW_FILTER_SQL_OPER
 | Var | Default | Description |
 |---|---|---|
 | `SHADOW_FILTER_MODE` | `""` | `include` mirrors only matching queries; `exclude` mirrors everything except matches. Empty disables filtering. |
-| `SHADOW_FILTER_SQL_OPERATIONS` | _(empty)_ | Comma-separated operation classes (`SELECT`, `INSERT`, …) — pg's `Query`/`Parse` are matched by their statement text. |
+| `SHADOW_FILTER_SQL_OPERATIONS` | _(empty)_ | Comma-separated operation classes (`SELECT`, `INSERT`, …) — pg's `Query`/`Parse` are matched by their statement text, with comments skipped as on the MySQL path (see the README). Text with a dollar-quoted string (`$$`, `$tag$`) or a nested block comment is split without comment handling; `$1` parameters are unaffected. |
 | `SHADOW_FILTER_PATTERNS` | _(empty)_ | Comma-separated regex patterns matched against the full query text. |
 | `SHADOW_SAMPLE_RATE` | `1.0` | Fraction of client connections to mirror to the shadow. `0.0` skips all; `1.0` mirrors all. |
 

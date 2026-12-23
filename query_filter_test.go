@@ -2906,3 +2906,307 @@ func TestStripAllBlockComments(t *testing.T) {
 		})
 	}
 }
+
+// =============================================================================
+// Comments in the statement splitter
+// =============================================================================
+
+// readOnlyIncludeFilter mirrors reads and session setup only, the usual
+// configuration for shadowing a read workload.
+func readOnlyIncludeFilter() *QueryFilter {
+	return &QueryFilter{
+		mode: "include",
+		sqlOperations: map[string]bool{
+			"SELECT": true, "WITH": true, "SET": true, "USE": true, "SET_CATALOG": true,
+		},
+		sampleRate: 1.0,
+	}
+}
+
+func TestSplitStatements_SkipsComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected []string
+	}{
+		{"block_comment_with_semicolon_and_quote", "/* step 1; it's */ SELECT 1", []string{"SELECT 1"}},
+		{"line_comment_with_semicolon_and_quote", "-- it's; fine\nSELECT 1", []string{"SELECT 1"}},
+		{"line_comment_between_clauses", "SELECT a -- it's; x\nFROM t WHERE b = 'p;q'", []string{"SELECT a  \nFROM t WHERE b = 'p;q'"}},
+		{"block_comment_between_clauses", "SELECT a /* it's; x */ FROM t", []string{"SELECT a   FROM t"}},
+		{"comments_between_statements", "SET CATALOG c; /* a;b */ USE s; -- it's\nSELECT 1", []string{"SET CATALOG c", "USE s", "SELECT 1"}},
+		{"crlf_line_endings", "-- it's; x\r\nSELECT 1;\r\n/* y; */\r\nSELECT 2", []string{"SELECT 1", "SELECT 2"}},
+		{"line_comment_ends_at_bare_cr", "SELECT 1 -- x\r; SELECT 2", []string{"SELECT 1", "SELECT 2"}},
+		{"optimizer_hint_with_semicolon", "SELECT /*+ SET_VAR(a='x;y') */ 1", []string{"SELECT   1"}},
+		{"empty_block_comment", "SELECT/**/1", []string{"SELECT 1"}},
+		{"line_comment_at_end_of_text", "SELECT 1; --", []string{"SELECT 1"}},
+		{"line_comment_without_newline", "SELECT 1 -- it's; the end", []string{"SELECT 1"}},
+		{"positional_parameter_is_not_a_dollar_quote", "SELECT $1 /* a;b */", []string{"SELECT $1"}},
+		{"comment_markers_inside_strings_stay", `SELECT '--', '/*', "-- x" FROM t; SELECT 2`, []string{`SELECT '--', '/*', "-- x" FROM t`, "SELECT 2"}},
+		{"comment_markers_inside_backticks_stay", "SELECT `a -- b;` FROM t; SELECT 2", []string{"SELECT `a -- b;` FROM t", "SELECT 2"}},
+		{"dashes_without_space_are_sql", "SELECT 5--1; SELECT 2", []string{"SELECT 5--1", "SELECT 2"}},
+		{"hash_is_sql", "SELECT 1 # a; SELECT 2", []string{"SELECT 1 # a", "SELECT 2"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitStatements(tt.query)
+			if len(got) != len(tt.expected) {
+				t.Fatalf("splitStatements(%q) = %q, want %q", tt.query, got, tt.expected)
+			}
+			for i := range got {
+				if got[i] != tt.expected[i] {
+					t.Errorf("splitStatements(%q)[%d] = %q, want %q", tt.query, i, got[i], tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// Constructs that MySQL, StarRocks and PostgreSQL read differently make the
+// splitter ignore comments, exactly as it did before it handled them.
+func TestSplitStatements_DialectDifferencesSplitAsBefore(t *testing.T) {
+	queries := []string{
+		"SELECT /*!40001 SQL_NO_CACHE */ * FROM t",                // MySQL runs the body
+		"/*!; DELETE FROM t */ SELECT 1",                          // MySQL runs the body
+		"/*M!100100 SET a = 1 */; SELECT 1",                       // MariaDB executable comment
+		"/* /* */ SELECT 1",                                       // PostgreSQL nests
+		"/*/*/ SELECT 1",                                          // PostgreSQL reads a nested opener
+		"SELECT 1 /* unterminated; DELETE FROM t",                 // unterminated
+		"SELECT $$a;b$$",                                          // PostgreSQL dollar quote
+		"SELECT $tag$ -- $tag$; SELECT 2",                         // tagged dollar quote
+		"SELECT a$b FROM t; /* it's */ SELECT 2",                  // '$' in a MySQL identifier
+		"SELECT $_x$ it's $_x$; DELETE FROM t",                    // tag starting with '_'
+		"SELECT 1 /* \xc3\xa9 */; SELECT $\xc3\xa9$ x $\xc3\xa9$", // non-ASCII tag
+	}
+
+	for _, q := range queries {
+		t.Run(q, func(t *testing.T) {
+			if _, ok := splitStatementsSkippingComments(q); ok {
+				t.Errorf("splitStatementsSkippingComments(%q) handled the comments, want a fallback", q)
+			}
+			got, want := splitStatements(q), splitStatementsIgnoringComments(q)
+			if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+				t.Errorf("splitStatements(%q) = %q, want the comment-unaware split %q", q, got, want)
+			}
+		})
+	}
+}
+
+func TestExtractPrimarySQLOperation_CommentsWithSemicolonsAndQuotes(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected string
+	}{
+		{"leading_block_comment_with_semicolon", "/* step 1; step 2 */ SELECT 1", "SELECT"},
+		{"leading_block_comment_with_quote", "/* don't */ SELECT 1 FROM t WHERE a = 'x;y'", "SELECT"},
+		{"line_comment_with_semicolon_between_clauses", "SELECT 1 -- x; y\nFROM t", "SELECT"},
+		{"line_comment_with_quote_between_clauses", "SELECT a FROM t -- it's\nWHERE b = 'p;q'", "SELECT"},
+		{"comment_inside_cte", "WITH x AS (SELECT 1 /* a;b */) SELECT * FROM x", "WITH"},
+		{"comments_in_preamble", "SET CATALOG c; /* it's; */ USE s; -- a;b\nSELECT 1", "SELECT"},
+		{"crlf_line_endings", "-- it's; x\r\nSELECT 1;\r\n", "SELECT"},
+		{"nested_looking_block_comment", "/* /* */ SELECT 1", "SELECT"},
+		{"line_comment_between_keywords", "INSERT -- target\nOVERWRITE t SELECT 1", "INSERT_OVERWRITE"},
+		{"comment_only_statement", "SELECT 1; /* it's; done */", "SELECT"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ExtractPrimarySQLOperation(tt.query); got != tt.expected {
+				t.Errorf("ExtractPrimarySQLOperation(%q) = %q, want %q", tt.query, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestQueryFilter_ReadsWithCommentsAreMirrored(t *testing.T) {
+	f := readOnlyIncludeFilter()
+	queries := []string{
+		"/* report; owner: it's me */ SELECT count(*) FROM t",
+		"SELECT 1 /* it's */ FROM t WHERE a = 'x;y'",
+		"-- cache off; see notes\nSELECT * FROM t WHERE id = 1",
+		"SELECT a, -- the key; keep it\n b FROM t",
+		"WITH x AS (SELECT 1) /* step 2; */ SELECT * FROM x",
+		"SET CATALOG c; -- schema; here\nUSE s; /* a;b */ SELECT 1",
+		"/* a;b */\r\nSELECT 1\r\n",
+	}
+
+	for _, q := range queries {
+		t.Run(q, func(t *testing.T) {
+			if allowed, reason := f.Allow(QueryRequest{Command: "COM_QUERY", QueryText: q}); !allowed {
+				t.Errorf("Allow(%q) = false (%s), want true", q, reason)
+			}
+		})
+	}
+}
+
+// Writes next to comments, comment markers in strings and dialect differences
+// must never be classified as reads.
+func TestQueryFilter_WritesNearCommentsStayFiltered(t *testing.T) {
+	f := readOnlyIncludeFilter()
+	queries := []string{
+		"/* ; */ DELETE FROM t",
+		"-- x\nINSERT INTO t VALUES (1)",
+		"/* it's */ INSERT INTO t VALUES (1)",
+		"SELECT 1; /* */ DROP TABLE t",
+		"SELECT 1; -- it's\nDELETE FROM t",
+		// A quote inside a comment used to open a string that hid the write.
+		"/* it's */ SELECT 1; DELETE FROM t",
+		"-- don't\nSELECT 1; DELETE FROM t",
+		"SELECT 1 /* ' */; DELETE FROM t",
+		// Comment markers inside strings are not comments.
+		"SELECT '--'; DELETE FROM t",
+		"SELECT '/*' AS a; DELETE FROM t",
+		"SELECT 'a -- b'; DELETE FROM t",
+		"SELECT `x -- y`; DELETE FROM t",
+		// Unterminated comments.
+		"/* ; DELETE FROM t",
+		"SELECT 1 /* ; DELETE FROM t",
+		// StarRocks ends a line comment at a bare CR.
+		"SELECT 1 -- x\r; DELETE FROM t",
+		// MySQL reads "--" without a space as two minus signs.
+		"SELECT 5--1; DELETE FROM t",
+		// "#" is an operator in PostgreSQL.
+		"SELECT 1 # x; DELETE FROM t",
+		// MySQL runs the body of an executable comment.
+		"/*!; DELETE FROM t */ SELECT 1",
+		"/*!-- x */ SELECT 1; DELETE FROM t",
+		// PostgreSQL nests block comments and has dollar-quoted strings.
+		"/* /* */ SELECT 1; DELETE FROM t */ SELECT 2",
+		"/* /* ' */ SELECT 'x */ SELECT 1; DELETE FROM t",
+		"SELECT $$ -- $$; DELETE FROM t",
+		"SELECT $$/*$$; DELETE FROM t -- */",
+	}
+
+	for _, q := range queries {
+		t.Run(q, func(t *testing.T) {
+			allowed, reason := f.Allow(QueryRequest{Command: "COM_QUERY", QueryText: q})
+			if allowed {
+				t.Errorf("Allow(%q) = true (op %q), want filtered", q, ExtractPrimarySQLOperation(q))
+			}
+			if reason != FilterReasonSQLOperation {
+				t.Errorf("Allow(%q) reason = %q, want %q", q, reason, FilterReasonSQLOperation)
+			}
+		})
+	}
+}
+
+// Through the proxy: the primary receives every query byte for byte, the
+// shadow receives the commented read and not the write behind a comment.
+func TestProxyWithQueryFilter_IntegrationCommentedQueries(t *testing.T) {
+	primaryServer, err := NewMockMySQLServer("root", "", buildMySQLOKPacket(1))
+	if err != nil {
+		t.Fatalf("Failed to create primary mock server: %v", err)
+	}
+	defer primaryServer.Close()
+
+	shadowServer, err := NewMockMySQLServer("root", "", buildMySQLOKPacket(1))
+	if err != nil {
+		t.Fatalf("Failed to create shadow mock server: %v", err)
+	}
+	defer shadowServer.Close()
+
+	primaryHost, primaryPort, _ := net.SplitHostPort(primaryServer.Addr())
+	shadowHost, shadowPort, _ := net.SplitHostPort(shadowServer.Addr())
+
+	config := &Config{
+		ListenAddr:                "127.0.0.1:0",
+		PrimaryHost:               primaryHost,
+		PrimaryPort:               primaryPort,
+		PrimaryUser:               "root",
+		ShadowHost:                shadowHost,
+		ShadowPort:                shadowPort,
+		ShadowUser:                "root",
+		ShadowQueueSize:           100,
+		ShadowReadTimeout:         5 * time.Second,
+		ShadowDrainTimeout:        500 * time.Millisecond,
+		ShadowFilterMode:          "include",
+		ShadowFilterSQLOperations: []string{"SELECT", "WITH", "SET", "USE", "SET_CATALOG"},
+		ShadowSampleRate:          1.0,
+	}
+
+	proxy, err := NewTCPProxy(config)
+	if err != nil {
+		t.Fatalf("NewTCPProxy failed: %v", err)
+	}
+	if proxy.queryFilter, err = NewQueryFilter(config); err != nil {
+		t.Fatalf("NewQueryFilter failed: %v", err)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to create proxy listener: %v", err)
+	}
+	defer listener.Close()
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		proxy.handleConnection(conn, nil)
+	}()
+
+	proxyConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to connect to proxy: %v", err)
+	}
+	defer proxyConn.Close()
+
+	buf := make([]byte, 4096)
+	proxyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := proxyConn.Read(buf)
+	if err != nil {
+		t.Fatalf("Failed to read handshake: %v", err)
+	}
+	proxyConn.Write(buildTestAuthPacket("root", "", buf[:n]))
+	proxyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := proxyConn.Read(buf); err != nil {
+		t.Fatalf("Failed to read auth response: %v", err)
+	}
+
+	read := buildMySQLQueryPacket("/* nightly report; it's read-only */ SELECT count(*) FROM read_marker", 0)
+	write := buildMySQLQueryPacket("/* it's; */ DELETE FROM write_marker", 0)
+	last := buildMySQLQueryPacket("SELECT 'last_marker'", 0)
+	sent := [][]byte{read, write, last}
+	for _, pkt := range sent {
+		proxyConn.Write(pkt)
+		proxyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := proxyConn.Read(buf); err != nil {
+			t.Fatalf("Failed to read query response: %v", err)
+		}
+	}
+
+	got := primaryServer.Received()
+	if len(got) != len(sent) {
+		t.Fatalf("primary received %d packets, want %d: %q", len(got), len(sent), got)
+	}
+	for i := range sent {
+		if string(got[i]) != string(sent[i]) {
+			t.Errorf("primary packet %d = %q, want %q unchanged", i, got[i], sent[i])
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for countReceivedWithSubstring(shadowServer, "last_marker") == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := countReceivedWithSubstring(shadowServer, "last_marker"); got != 1 {
+		t.Fatalf("shadow received the last read %d times, want 1", got)
+	}
+	if got := countReceivedWithSubstring(shadowServer, "read_marker"); got != 1 {
+		t.Errorf("shadow received the commented read %d times, want 1", got)
+	}
+	// The shadow worker sends in order, so a mirrored write would have arrived
+	// before the last read.
+	if got := countReceivedWithSubstring(shadowServer, "write_marker"); got != 0 {
+		t.Errorf("shadow received the write behind a comment %d times, want 0", got)
+	}
+}
+
+func BenchmarkExtractPrimarySQLOperation_Comments(b *testing.B) {
+	query := "/* report; owner: it's me */ SET CATALOG c; -- schema\nUSE s; SELECT a, b FROM t WHERE dt = '2026-01-01'"
+	for i := 0; i < b.N; i++ {
+		ExtractPrimarySQLOperation(query)
+	}
+}
