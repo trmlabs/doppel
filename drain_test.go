@@ -426,6 +426,7 @@ func TestShutdownClosesIdleMySQLConnection(t *testing.T) {
 		t.Errorf("drain of an idle connection took %v", elapsed)
 	}
 	h.assertDrainCounts(t, 1, 0)
+	h.waitHandlers(t, 1, 5*time.Second)
 }
 
 func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
@@ -445,10 +446,11 @@ func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
 	h.assertDrainCounts(t, 1, 0)
+	h.waitHandlers(t, 1, 5*time.Second)
 }
 
-// A command whose first bytes reached the proxy before shutdown began is not
-// cut: the drain waits for the rest, the primary gets the whole command and the
+// A command whose first bytes the proxy read before shutdown began is not cut:
+// the drain waits for the rest, the primary gets the whole command and the
 // client its reply.
 func TestShutdownWaitsForMySQLCommandStillArriving(t *testing.T) {
 	primary := newFakeMySQLBackend(t, nil)
@@ -569,6 +571,7 @@ func TestShutdownMySQLPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 
 			conn, query := startInFlightMySQLQuery(t, h, primary)
 			h.cancel()
+			waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 			g.open()
 			if got := readFullResultSet(t, conn); !bytes.Equal(got, mysqlTextResultSet()) {
 				t.Fatalf("result set differs:\n got %x\nwant %x", got, mysqlTextResultSet())
@@ -821,7 +824,7 @@ func TestShutdownWaitsForPgPipelineSync(t *testing.T) {
 	h.assertDrainCounts(t, 1, 0)
 }
 
-// As on the MySQL path: a message whose first byte reached the proxy before
+// As on the MySQL path: a message whose first byte the proxy read before
 // shutdown began is read in full, relayed and answered before the close.
 func TestShutdownWaitsForPgMessageStillArriving(t *testing.T) {
 	primary := newFakePgBackend(t, nil)
@@ -889,6 +892,7 @@ func TestShutdownPgPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 			}
 
 			h.cancel()
+			waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 			g.open()
 			if got := readPgUntilReady(t, conn); !bytes.Equal(got, pgQueryResponse()) {
 				t.Fatalf("response differs:\n got %x\nwant %x", got, pgQueryResponse())
