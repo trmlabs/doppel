@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -325,6 +330,82 @@ func TestBusyClearsDrainDeadlineSetAfterRead(t *testing.T) {
 		t.Fatalf("read after busy: %v (the drain deadline was not cleared)", err)
 	}
 	dc.release()
+}
+
+// After the first SIGTERM starts the drain, a second one must end the process at
+// once. The test runs itself again as a child process whose drain never
+// finishes, and signals it twice.
+func TestSecondSignalExitsDuringDrain(t *testing.T) {
+	if os.Getenv("DOPPEL_TEST_SIGNAL_CHILD") == "1" {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelOnSignal(cancel)
+		fmt.Println("ready")
+		<-ctx.Done()
+		fmt.Println("draining")
+		time.Sleep(time.Minute) // a drain that does not finish in time
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSecondSignalExitsDuringDrain$")
+	cmd.Env = append(os.Environ(), "DOPPEL_TEST_SIGNAL_CHILD=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	lines := make(chan string, 16)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+	awaitLine := func(want string) {
+		t.Helper()
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("child exited before printing %q", want)
+				}
+				if line == want {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("child did not print %q", want)
+			}
+		}
+	}
+
+	awaitLine("ready")
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	awaitLine("draining")
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{}) // closed when the child's stdout reaches EOF
+	go func() {
+		for range lines {
+		}
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child still running 5 s after the second SIGTERM")
+	}
+	_ = cmd.Wait()
+	ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+		t.Fatalf("child ended with %v, want it killed by the second SIGTERM", cmd.ProcessState)
+	}
 }
 
 // --- MySQL path ---

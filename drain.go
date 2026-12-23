@@ -11,7 +11,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -169,6 +172,20 @@ func (d *clientDrainer) wait(timeout time.Duration) (drained, forced int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.drained, d.forced
+}
+
+// cancelOnSignal calls cancel on the first SIGINT or SIGTERM, which starts the
+// drain. It then stops catching them, so a second signal ends the process at
+// once.
+func cancelOnSignal(cancel context.CancelFunc) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		signal.Stop(sigCh)
+		log.Println("Shutting down...")
+		cancel()
+	}()
 }
 
 // serveClients accepts client connections and runs handle for each until ctx
