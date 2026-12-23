@@ -81,13 +81,20 @@ func (c *drainConn) idle() bool {
 }
 
 // busy marks that a command was read and is being proxied; a drain lets it finish.
+// A drain that began after the read returned has already set a past read
+// deadline; clear it, since the command can still read from the client (pgwire
+// COPY FROM STDIN).
 func (c *drainConn) busy() {
 	if c == nil {
 		return
 	}
 	c.d.mu.Lock()
+	interrupted := c.waiting && c.d.draining
 	c.waiting = false
 	c.d.mu.Unlock()
+	if interrupted {
+		_ = c.conn.SetReadDeadline(time.Time{})
+	}
 }
 
 // draining reports whether shutdown has begun, so the caller can skip logging

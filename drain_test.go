@@ -282,6 +282,31 @@ func TestShutdownClosesListenerAndFlipsReadiness(t *testing.T) {
 	}
 }
 
+// A drain that begins after an idle read returned, but before busy, must not
+// leave its past read deadline on the connection: the command may still read
+// from the client.
+func TestBusyClearsDrainDeadlineSetAfterRead(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	d := newClientDrainer()
+	dc, ok := d.track(server)
+	if !ok {
+		t.Fatal("track refused before shutdown")
+	}
+	if !dc.idle() {
+		t.Fatal("idle reported shutdown before begin")
+	}
+	d.begin() // sets a past read deadline on the idle connection
+	dc.busy()
+
+	go func() { _, _ = client.Write([]byte{1}) }()
+	if _, err := server.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("read after busy: %v (the drain deadline was not cleared)", err)
+	}
+	dc.release()
+}
+
 // --- MySQL path ---
 
 func TestShutdownClosesIdleMySQLConnection(t *testing.T) {
