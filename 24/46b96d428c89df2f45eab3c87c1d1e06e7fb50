@@ -1,0 +1,25 @@
+drain.go
+  s_569d5d4ed62bad::t_331ee6a26c079f 14-15,17,177-190
+drain_test.go
+  s_569d5d4ed62bad::t_b9e2ee4c8e349e 4,9,14-15,17,335-410
+main.go
+  s_569d5d4ed62bad::t_21ee080c3c3ccb 223
+pg_main.go
+  s_569d5d4ed62bad::t_fdc40652439f14 205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "2446b96d428c89df2f45eab3c87c1d1e06e7fb50",
+  "prompts": {},
+  "sessions": {
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
