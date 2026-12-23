@@ -240,7 +240,7 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SHUTDOWN_DRAIN_TIMEOUT_MS` | After SIGTERM/SIGINT, how long open client connections get to finish their current command before they are force-closed. Not related to `SHADOW_DRAIN_TIMEOUT_MS`. `0` closes idle connections and force-closes the rest at once; negative fails startup. | `25000` |
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | After SIGTERM/SIGINT, how long open client connections get to finish their current command before they are force-closed. Not related to `SHADOW_DRAIN_TIMEOUT_MS`. `0` closes idle connections and force-closes the rest at once; a negative value, or one too large for a Go duration, fails startup. | `25000` |
 
 On SIGTERM or SIGINT the proxy:
 

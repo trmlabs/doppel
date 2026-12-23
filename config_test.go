@@ -1,7 +1,9 @@
 package main
 
 import (
+	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -238,13 +240,45 @@ func TestShadowHandshakeTimeoutConfig(t *testing.T) {
 
 func TestShutdownDrainTimeoutConfig(t *testing.T) {
 	cfg := loadConfig()
-	if cfg.ShutdownDrainTimeout != 25*time.Second {
-		t.Errorf("ShutdownDrainTimeout default = %v, want 25s", cfg.ShutdownDrainTimeout)
+	if cfg.ShutdownDrainTimeoutMS != 25000 {
+		t.Errorf("ShutdownDrainTimeoutMS default = %d, want 25000", cfg.ShutdownDrainTimeoutMS)
 	}
 
 	t.Setenv("SHUTDOWN_DRAIN_TIMEOUT_MS", "1500")
 	cfg = loadConfig()
-	if cfg.ShutdownDrainTimeout != 1500*time.Millisecond {
-		t.Errorf("ShutdownDrainTimeout = %v, want 1.5s", cfg.ShutdownDrainTimeout)
+	if cfg.ShutdownDrainTimeoutMS != 1500 {
+		t.Errorf("ShutdownDrainTimeoutMS = %d, want 1500", cfg.ShutdownDrainTimeoutMS)
+	}
+}
+
+// main fails startup when shutdownDrainTimeout returns an error, for both protocols.
+func TestShutdownDrainTimeoutValidation(t *testing.T) {
+	maxMS := int64(math.MaxInt64 / int64(time.Millisecond))
+	for _, tc := range []struct {
+		name    string
+		ms      int64
+		want    time.Duration
+		wantErr bool
+	}{
+		{"zero", 0, 0, false},
+		{"default", 25000, 25 * time.Second, false},
+		{"largest representable", maxMS, time.Duration(maxMS) * time.Millisecond, false},
+		{"negative", -1, 0, true},
+		{"overflows time.Duration", maxMS + 1, 0, true},
+		{"would wrap to under 1 ms", 18446744073710, 0, true},
+		{"max int", math.MaxInt64, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := shutdownDrainTimeout(int(tc.ms))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("shutdownDrainTimeout(%d) error = %v, want error %v", tc.ms, err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "SHUTDOWN_DRAIN_TIMEOUT_MS") {
+				t.Errorf("error %q does not name SHUTDOWN_DRAIN_TIMEOUT_MS", err)
+			}
+			if got != tc.want {
+				t.Errorf("shutdownDrainTimeout(%d) = %v, want %v", tc.ms, got, tc.want)
+			}
+		})
 	}
 }

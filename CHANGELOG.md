@@ -15,9 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   point between commands (pgwire: after a ReadyForQuery, never inside a
   Parse...Sync pipeline). Connections still open after
   `SHUTDOWN_DRAIN_TIMEOUT_MS` (default 25000) are force-closed and the process
-  exits. A negative value fails startup. Queued shadow commands are not waited for:
-  they are dropped at exit, and the count is logged. Previously the process exited
-  at once, cutting every open client connection and in-flight query.
+  exits. A negative value, or one too large for a Go duration, fails startup.
+  Queued shadow commands are not waited for: they are dropped at exit, and the
+  count is logged. Previously the process exited at once, cutting every open
+  client connection and in-flight query.
 
 ### Changed (pgwire path)
 

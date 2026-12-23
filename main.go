@@ -28,9 +28,11 @@ func main() {
 	if config.PrimaryHost == "" {
 		log.Fatal("PRIMARY_HOST is required")
 	}
-	if config.ShutdownDrainTimeout < 0 {
-		log.Fatalf("SHUTDOWN_DRAIN_TIMEOUT_MS must be >= 0, got %d", config.ShutdownDrainTimeout.Milliseconds())
+	drainTimeout, err := shutdownDrainTimeout(config.ShutdownDrainTimeoutMS)
+	if err != nil {
+		log.Fatal(err)
 	}
+	config.ShutdownDrainTimeout = drainTimeout
 
 	// Dispatch on protocol. Both paths support shadow mirroring; the pg path
 	// is run from runPostgresProxy in pg_main.go.
