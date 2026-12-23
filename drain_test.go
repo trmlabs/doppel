@@ -524,7 +524,7 @@ func TestShutdownDrainsMySQLTLSClients(t *testing.T) {
 }
 
 func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
-	g := newGate(t) // never opened: the primary never answers
+	g := newGate(t) // the primary does not answer until the end of the test
 	primary := gatedMySQLPrimary(t, g)
 	shadowHost, shadowPort := closedAddr(t)
 	const timeout = 300 * time.Millisecond
@@ -541,6 +541,8 @@ func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
 		t.Fatalf("connection still open after the forced close: %v", err)
 	}
 	h.assertDrainCounts(t, 0, 1)
+	g.open() // the handler is still waiting for the primary's reply
+	h.waitHandlers(t, 1, 5*time.Second)
 }
 
 // The shadow must never delay the primary or the drain: with the shadow down or
