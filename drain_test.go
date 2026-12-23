@@ -481,6 +481,48 @@ func TestShutdownWaitsForMySQLCommandStillArriving(t *testing.T) {
 	h.waitHandlers(t, 1, 5*time.Second)
 }
 
+// With client TLS the drain sets its read deadline on the accepted socket under
+// the TLS connection. An idle TLS client must still be closed at once, and a TLS
+// client with a query in flight must get the full result set before the close.
+func TestShutdownDrainsMySQLTLSClients(t *testing.T) {
+	pki := newTestPKI(t, "proxy.test")
+	g := newGate(t)
+	primary := gatedMySQLPrimary(t, g)
+	shadowHost, shadowPort := closedAddr(t)
+	cfg := baseMySQLConfig(primary, shadowHost, shadowPort)
+	cfg.TLSEnabled = true
+	cfg.TLSCertFile = pki.certFile
+	cfg.TLSKeyFile = pki.keyFile
+	proxy, err := NewTCPProxy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startDrainHarness(t, proxy.drainer, 10*time.Second, func(c net.Conn) { proxy.handleConnection(c, nil) })
+
+	idle, _, _ := clientLogin(t, h.dial(t), true)
+	waitConnState(t, proxy.drainer, true) // the idle client's TLS read is pending
+	busy, _, _ := clientLogin(t, h.dial(t), true)
+	if _, err := busy.Write(buildMySQLQueryPacket("SELECT 1", 0)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "the primary to receive the query", func() bool {
+		_, _, cmds := primary.snapshot()
+		return len(cmds) == 1
+	})
+
+	h.cancel()
+	expectClosed(t, idle, time.Second)
+	h.assertServing(t, "while a TLS query was in flight")
+	g.open()
+	if got := readFullResultSet(t, busy); !bytes.Equal(got, mysqlTextResultSet()) {
+		t.Fatalf("result set relayed over TLS during drain differs:\n got %x\nwant %x", got, mysqlTextResultSet())
+	}
+	expectClosed(t, busy, time.Second)
+	h.waitServed(t, 2*time.Second)
+	h.assertDrainCounts(t, 2, 0)
+	h.waitHandlers(t, 2, 5*time.Second)
+}
+
 func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
 	g := newGate(t) // never opened: the primary never answers
 	primary := gatedMySQLPrimary(t, g)
