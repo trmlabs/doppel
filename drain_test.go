@@ -437,6 +437,7 @@ func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
 
 	conn, _ := startInFlightMySQLQuery(t, h, primary)
 	h.cancel()
+	waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 	h.assertServing(t, "while a query was in flight")
 
 	g.open()
@@ -466,6 +467,7 @@ func TestShutdownWaitsForMySQLCommandStillArriving(t *testing.T) {
 	waitConnState(t, proxy.drainer, false)
 
 	h.cancel()
+	waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 	h.assertServing(t, "while a command was still arriving")
 	if _, err := conn.Write(query[6:]); err != nil {
 		t.Fatalf("write the rest of the command during drain: %v", err)
@@ -780,6 +782,7 @@ func TestShutdownLetsInFlightPgQueryFinishThenClosesIdle(t *testing.T) {
 	waitFor(t, 5*time.Second, "the primary to receive the query", func() bool { return len(primary.received()) == 1 })
 
 	h.cancel()
+	waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 	h.assertServing(t, "while a query was in flight")
 	g.open()
 	if got := readPgUntilReady(t, conn); !bytes.Equal(got, pgQueryResponse()) {
@@ -807,6 +810,7 @@ func TestShutdownWaitsForPgPipelineSync(t *testing.T) {
 	waitFor(t, 5*time.Second, "the primary to receive the pipeline", func() bool { return len(primary.received()) == 3 })
 
 	h.cancel()
+	waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 	h.assertServing(t, "inside an extended-protocol pipeline")
 	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, err := conn.Read(make([]byte, 1)); !isTimeout(err) {
@@ -839,6 +843,7 @@ func TestShutdownWaitsForPgMessageStillArriving(t *testing.T) {
 	waitConnState(t, h.d, false)
 
 	h.cancel()
+	waitFor(t, 5*time.Second, "the drain to begin", h.d.Draining)
 	h.assertServing(t, "while a message was still arriving")
 	if _, err := conn.Write(query[3:]); err != nil {
 		t.Fatalf("write the rest of the message during drain: %v", err)
