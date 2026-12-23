@@ -1,0 +1,25 @@
+CHANGELOG.md
+  s_569d5d4ed62bad::t_f50191a97903a4 13,17-23
+README.md
+  s_569d5d4ed62bad::t_2015d6c39f5d86 248-250,252,254-261
+docs/STARROCKS.md
+  s_569d5d4ed62bad::t_e874ad35027029 139
+drain.go
+  s_569d5d4ed62bad::t_1a433a821c35ac 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "179fcd3dc08f41bc91b6f9fbb4d6e78f5c9612a4",
+  "prompts": {},
+  "sessions": {
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
