@@ -1,0 +1,33 @@
+pg_shadow_filter_test.go
+  s_569d5d4ed62bad::t_89cd1dc42e93a3 522-523
+  s_569d5d4ed62bad::t_e07797629195c2 490-521,524-537
+README.md
+  s_569d5d4ed62bad::t_10883069360f44 291
+query_filter_test.go
+  s_569d5d4ed62bad::t_98fa39d2c88b83 3026-3030
+  s_569d5d4ed62bad::t_7cc74387375b59 2923,2948,2962,2980,2992,3011,3019,3032,3040,3078,3090,3099,3105,3125,3130,3133,3138,3145,3152,3160,3165,3170-3201,3203,3210
+  s_569d5d4ed62bad::t_08bdfd000ebbc5 2909-2922,2924-2947,2949-2961,2963-2979,2981-2991,2993-3010,3012-3018,3020-3025,3031,3033-3039,3041-3077,3079-3089,3091-3098,3100-3104,3106-3124,3126-3129,3131-3132,3134-3137,3139-3144,3146-3151,3153-3159,3161-3164,3166-3169,3202,3204-3209,3211-3212
+docs/POSTGRES.md
+  s_569d5d4ed62bad::t_43602f06194d05 124
+query_filter.go
+  s_569d5d4ed62bad::t_e54e0e9ef0e01d 237-240
+  s_569d5d4ed62bad::t_3c6fa97e630509 229-236,242-337
+CHANGELOG.md
+  s_569d5d4ed62bad::t_99f27ae8ef370a 60-76
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "f2b96d562a8ca4e61dfd77389d7180b863237eb2",
+  "prompts": {},
+  "sessions": {
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
