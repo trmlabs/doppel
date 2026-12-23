@@ -20,9 +20,10 @@ import (
 
 // drainHarness runs serveClients on a loopback listener.
 type drainHarness struct {
-	addr   string
-	cancel context.CancelFunc
-	done   chan struct{} // closed when serveClients returns
+	addr    string
+	cancel  context.CancelFunc
+	done    chan struct{} // closed when serveClients returns
+	handled chan struct{} // one send per connection handler that returned
 }
 
 func startDrainHarness(t *testing.T, d *clientDrainer, timeout time.Duration, handle func(net.Conn)) *drainHarness {
@@ -33,10 +34,14 @@ func startDrainHarness(t *testing.T, d *clientDrainer, timeout time.Duration, ha
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	h := &drainHarness{addr: ln.Addr().String(), cancel: cancel, done: make(chan struct{})}
+	h := &drainHarness{addr: ln.Addr().String(), cancel: cancel, done: make(chan struct{}), handled: make(chan struct{}, 16)}
+	serve := func(c net.Conn) {
+		defer func() { h.handled <- struct{}{} }()
+		handle(c)
+	}
 	go func() {
 		defer close(h.done)
-		if err := serveClients(ctx, ln, d, timeout, handle); err != nil {
+		if err := serveClients(ctx, ln, d, timeout, serve); err != nil {
 			t.Errorf("serveClients: %v", err)
 		}
 	}()
@@ -64,6 +69,60 @@ func (h *drainHarness) waitServed(t *testing.T, within time.Duration) time.Durat
 	case <-time.After(within):
 		t.Fatalf("serveClients did not return within %v", within)
 		return 0
+	}
+}
+
+// waitHandlers waits for n connection handlers to return, including their
+// deferred shadow cleanup, so the shadow counters they update land in this test
+// and not in a later one.
+func (h *drainHarness) waitHandlers(t *testing.T, n int, within time.Duration) {
+	t.Helper()
+	deadline := time.After(within)
+	for i := 0; i < n; i++ {
+		select {
+		case <-h.handled:
+		case <-deadline:
+			t.Fatalf("%d of %d connection handler(s) still running after %v", n-i, n, within)
+		}
+	}
+}
+
+// silentServer accepts TCP connections and never writes, like a shadow that
+// never sends its greeting. closeConns ends them, so a pending handshake fails
+// at once instead of at its timeout.
+type silentServer struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func newSilentServer(t *testing.T) *silentServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &silentServer{ln: ln}
+	t.Cleanup(func() { ln.Close(); s.closeConns() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.conns = append(s.conns, conn)
+			s.mu.Unlock()
+		}
+	}()
+	return s
+}
+
+func (s *silentServer) closeConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conns {
+		c.Close()
 	}
 }
 
@@ -290,19 +349,21 @@ func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
 // relayed unchanged and the drain finishes long before the shadow timeouts.
 func TestShutdownMySQLPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		shadow func(t *testing.T) (string, string)
+		name string
+		slow bool
 	}{
-		{"shadow down", closedAddr},
-		{"shadow slow", func(t *testing.T) (string, string) {
-			s := newFakeMySQLBackend(t, func(b *fakeMySQLBackend) { b.silentGreeting = true })
-			return s.host(), s.port()
-		}},
+		{"shadow down", false},
+		{"shadow slow", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newGate(t)
 			primary := gatedMySQLPrimary(t, g)
-			shadowHost, shadowPort := tc.shadow(t)
+			shadowHost, shadowPort := closedAddr(t)
+			var slowShadow *silentServer
+			if tc.slow {
+				slowShadow = newSilentServer(t)
+				shadowHost, shadowPort, _ = net.SplitHostPort(slowShadow.ln.Addr().String())
+			}
 			_, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
 			drained0, forced0 := shutdownCounts()
 
@@ -321,6 +382,10 @@ func TestShutdownMySQLPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 				t.Errorf("primary received %x, want exactly the client's query %x", cmds, query)
 			}
 			assertShutdownDeltas(t, drained0, forced0, 1, 0)
+			if slowShadow != nil {
+				slowShadow.closeConns() // end the pending shadow handshake now, not at its 10 s timeout
+			}
+			h.waitHandlers(t, 1, 5*time.Second)
 		})
 	}
 }
@@ -350,14 +415,7 @@ func newFakePgBackend(t *testing.T, configure func(*fakePgBackend)) *fakePgBacke
 	if configure != nil {
 		configure(b)
 	}
-	t.Cleanup(func() {
-		ln.Close()
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for _, c := range b.conns {
-			c.Close()
-		}
-	})
+	t.Cleanup(func() { ln.Close(); b.closeConns() })
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -375,6 +433,14 @@ func newFakePgBackend(t *testing.T, configure func(*fakePgBackend)) *fakePgBacke
 
 func (b *fakePgBackend) host() string { h, _, _ := net.SplitHostPort(b.ln.Addr().String()); return h }
 func (b *fakePgBackend) port() string { _, p, _ := net.SplitHostPort(b.ln.Addr().String()); return p }
+
+func (b *fakePgBackend) closeConns() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.conns {
+		c.Close()
+	}
+}
 
 func (b *fakePgBackend) received() []byte {
 	b.mu.Lock()
@@ -607,6 +673,10 @@ func TestShutdownPgPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 				t.Errorf("primary received frame types %q, want exactly one Query", got)
 			}
 			assertShutdownDeltas(t, drained0, forced0, 1, 0)
+			if slowShadow != nil {
+				slowShadow.closeConns() // end the stalled shadow read now, not at its 10 s timeout
+			}
+			h.waitHandlers(t, 1, 5*time.Second)
 		})
 	}
 }
