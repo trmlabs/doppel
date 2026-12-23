@@ -12,8 +12,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // --- Harness ---
@@ -21,6 +19,7 @@ import (
 // drainHarness runs serveClients on a loopback listener.
 type drainHarness struct {
 	addr    string
+	d       *clientDrainer
 	cancel  context.CancelFunc
 	done    chan struct{} // closed when serveClients returns
 	handled chan struct{} // one send per connection handler that returned
@@ -34,7 +33,7 @@ func startDrainHarness(t *testing.T, d *clientDrainer, timeout time.Duration, ha
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	h := &drainHarness{addr: ln.Addr().String(), cancel: cancel, done: make(chan struct{}), handled: make(chan struct{}, 16)}
+	h := &drainHarness{addr: ln.Addr().String(), d: d, cancel: cancel, done: make(chan struct{}), handled: make(chan struct{}, 16)}
 	serve := func(c net.Conn) {
 		defer func() { h.handled <- struct{}{} }()
 		handle(c)
@@ -136,20 +135,18 @@ func (h *drainHarness) assertServing(t *testing.T, what string) {
 	}
 }
 
-// shutdownCounts reads the shutdown counters so a test can assert on its own deltas.
-func shutdownCounts() (drained, forced float64) {
-	return testutil.ToFloat64(shutdownConnections.WithLabelValues("drained")),
-		testutil.ToFloat64(shutdownConnections.WithLabelValues("forced"))
-}
-
-func assertShutdownDeltas(t *testing.T, drained0, forced0, wantDrained, wantForced float64) {
+// assertDrainCounts checks the counts the drain-complete log line reports. Call
+// it after waitServed.
+func (h *drainHarness) assertDrainCounts(t *testing.T, wantDrained, wantForced int) {
 	t.Helper()
-	drained, forced := shutdownCounts()
-	if d := drained - drained0; d != wantDrained {
-		t.Errorf("drained connections = %v, want %v", d, wantDrained)
+	h.d.mu.Lock()
+	drained, forced := h.d.drained, h.d.forced
+	h.d.mu.Unlock()
+	if drained != wantDrained {
+		t.Errorf("drained connections = %d, want %d", drained, wantDrained)
 	}
-	if f := forced - forced0; f != wantForced {
-		t.Errorf("force-closed connections = %v, want %v", f, wantForced)
+	if forced != wantForced {
+		t.Errorf("force-closed connections = %d, want %d", forced, wantForced)
 	}
 }
 
@@ -313,7 +310,6 @@ func TestShutdownClosesIdleMySQLConnection(t *testing.T) {
 	primary := newFakeMySQLBackend(t, nil)
 	shadowHost, shadowPort := closedAddr(t)
 	_, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
-	drained0, forced0 := shutdownCounts()
 
 	conn, _, _ := clientLogin(t, h.dial(t), false)
 	if resp := runQuery(t, conn); resp[4] != 0x00 {
@@ -325,7 +321,7 @@ func TestShutdownClosesIdleMySQLConnection(t *testing.T) {
 	if elapsed := h.waitServed(t, 2*time.Second); elapsed > time.Second {
 		t.Errorf("drain of an idle connection took %v", elapsed)
 	}
-	assertShutdownDeltas(t, drained0, forced0, 1, 0)
+	h.assertDrainCounts(t, 1, 0)
 }
 
 func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
@@ -333,7 +329,6 @@ func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
 	primary := gatedMySQLPrimary(t, g)
 	shadowHost, shadowPort := closedAddr(t)
 	_, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
-	drained0, forced0 := shutdownCounts()
 
 	conn, _ := startInFlightMySQLQuery(t, h, primary)
 	h.cancel()
@@ -345,7 +340,7 @@ func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
 	}
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
-	assertShutdownDeltas(t, drained0, forced0, 1, 0)
+	h.assertDrainCounts(t, 1, 0)
 }
 
 func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
@@ -354,7 +349,6 @@ func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
 	shadowHost, shadowPort := closedAddr(t)
 	const timeout = 300 * time.Millisecond
 	_, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, timeout)
-	drained0, forced0 := shutdownCounts()
 
 	conn, _ := startInFlightMySQLQuery(t, h, primary)
 	h.cancel()
@@ -366,7 +360,7 @@ func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
 	if _, err := conn.Read(make([]byte, 1)); err == nil || isTimeout(err) {
 		t.Fatalf("connection still open after the forced close: %v", err)
 	}
-	assertShutdownDeltas(t, drained0, forced0, 0, 1)
+	h.assertDrainCounts(t, 0, 1)
 }
 
 // The shadow must never delay the primary or the drain: with the shadow down or
@@ -390,7 +384,6 @@ func TestShutdownMySQLPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 				shadowHost, shadowPort, _ = net.SplitHostPort(slowShadow.ln.Addr().String())
 			}
 			_, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
-			drained0, forced0 := shutdownCounts()
 
 			conn, query := startInFlightMySQLQuery(t, h, primary)
 			h.cancel()
@@ -406,7 +399,7 @@ func TestShutdownMySQLPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 			if len(cmds) != 1 || !bytes.Equal(cmds[0], query) {
 				t.Errorf("primary received %x, want exactly the client's query %x", cmds, query)
 			}
-			assertShutdownDeltas(t, drained0, forced0, 1, 0)
+			h.assertDrainCounts(t, 1, 0)
 			if slowShadow != nil {
 				slowShadow.closeConns() // end the pending shadow handshake now, not at its 10 s timeout
 			}
@@ -594,7 +587,6 @@ func TestShutdownLetsInFlightPgQueryFinishThenClosesIdle(t *testing.T) {
 	g := newGate(t)
 	primary := newFakePgBackend(t, func(b *fakePgBackend) { b.gate = g.ch })
 	h := pgDrainProxy(t, primary, "", "", 10*time.Second)
-	drained0, forced0 := shutdownCounts()
 
 	conn := pgClientLogin(t, h)
 	if _, err := conn.Write(buildMessage(pgMsgQuery, []byte("SELECT 1\x00"))); err != nil {
@@ -610,7 +602,7 @@ func TestShutdownLetsInFlightPgQueryFinishThenClosesIdle(t *testing.T) {
 	}
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
-	assertShutdownDeltas(t, drained0, forced0, 1, 0)
+	h.assertDrainCounts(t, 1, 0)
 }
 
 // Inside an extended-protocol pipeline (Parse/Bind/Execute sent, Sync not yet)
@@ -618,7 +610,6 @@ func TestShutdownLetsInFlightPgQueryFinishThenClosesIdle(t *testing.T) {
 func TestShutdownWaitsForPgPipelineSync(t *testing.T) {
 	primary := newFakePgBackend(t, nil)
 	h := pgDrainProxy(t, primary, "", "", 10*time.Second)
-	drained0, forced0 := shutdownCounts()
 
 	conn := pgClientLogin(t, h)
 	var pipeline []byte
@@ -645,7 +636,7 @@ func TestShutdownWaitsForPgPipelineSync(t *testing.T) {
 	}
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
-	assertShutdownDeltas(t, drained0, forced0, 1, 0)
+	h.assertDrainCounts(t, 1, 0)
 }
 
 func isTimeout(err error) bool {
@@ -673,7 +664,6 @@ func TestShutdownPgPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 				shadowHost, shadowPort = slowShadow.host(), slowShadow.port()
 			}
 			h := pgDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
-			drained0, forced0 := shutdownCounts()
 
 			conn := pgClientLogin(t, h)
 			if _, err := conn.Write(buildMessage(pgMsgQuery, []byte("SELECT 1\x00"))); err != nil {
@@ -697,7 +687,7 @@ func TestShutdownPgPrimaryUnchangedWhenShadowDownOrSlow(t *testing.T) {
 			if got := primary.received(); !bytes.Equal(got, []byte{pgMsgQuery}) {
 				t.Errorf("primary received frame types %q, want exactly one Query", got)
 			}
-			assertShutdownDeltas(t, drained0, forced0, 1, 0)
+			h.assertDrainCounts(t, 1, 0)
 			if slowShadow != nil {
 				slowShadow.closeConns() // end the stalled shadow read now, not at its 10 s timeout
 			}

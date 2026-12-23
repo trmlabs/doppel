@@ -18,10 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exits. A negative value fails startup. Queued shadow commands are not waited for:
   they are dropped at exit, and the count is logged. Previously the process exited
   at once, cutting every open client connection and in-flight query.
-- `shadow_proxy_shutdown_connections_total{result="drained|forced"}`: client
-  connections closed between commands, or force-closed at the drain timeout. The
-  drain-complete log line carries the same counts, since the process exits right
-  after the forced close and a scrape may not see it.
 
 ### Changed (pgwire path)
 

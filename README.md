@@ -95,7 +95,6 @@ All metrics use the `shadow_proxy_` prefix. The tables below cover the shared co
 | `shadow_proxy_queue_drops_total` | Queries dropped due to full shadow queue |
 | `shadow_proxy_queue_depth` | Current queue depth (sum across all workers) |
 | `shadow_proxy_shadow_dropped_total` | Queries dropped before reaching the shadow (labels: `reason=conn_dead\|init_failed\|...`) |
-| `shadow_proxy_shutdown_connections_total` | Client connections closed by the shutdown drain (labels: `result=drained\|forced`). See [Shutdown](#shutdown) |
 
 ## Query logging (GCS → BigQuery)
 

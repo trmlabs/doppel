@@ -22,6 +22,7 @@ type clientDrainer struct {
 	draining bool
 	conns    map[*drainConn]struct{}
 	drained  int           // connections closed between commands since the drain began
+	forced   int           // connections force-closed at the drain timeout
 	allDone  chan struct{} // closed once draining and no tracked connection is left
 }
 
@@ -121,7 +122,6 @@ func (c *drainConn) release() {
 	}
 	if !c.forced {
 		d.drained++
-		shutdownConnections.WithLabelValues("drained").Inc()
 	}
 	if len(d.conns) == 0 {
 		close(d.allDone)
@@ -163,13 +163,12 @@ func (d *clientDrainer) wait(timeout time.Duration) (drained, forced int) {
 			c.forced = true
 			_ = c.conn.Close()
 		}
-		forced = len(d.conns)
+		d.forced = len(d.conns)
 		d.mu.Unlock()
-		shutdownConnections.WithLabelValues("forced").Add(float64(forced))
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.drained, forced
+	return d.drained, d.forced
 }
 
 // serveClients accepts client connections and runs handle for each until ctx
