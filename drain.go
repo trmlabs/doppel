@@ -1,7 +1,7 @@
 // drain.go — Graceful shutdown for client connections. On SIGTERM/SIGINT the
-// proxy stops accepting, /ready answers 503, commands that have started to
-// arrive finish and their responses reach the client, and each client is
-// closed at its next idle point between commands. Connections still open after
+// proxy stops accepting, /ready answers 503, commands the proxy has started to
+// read finish and their responses reach the client, and each client is closed
+// at its next idle point between commands. Connections still open after
 // SHUTDOWN_DRAIN_TIMEOUT_MS are force-closed. Queued shadow work is not waited
 // for: it is dropped when the process exits.
 package main
@@ -84,7 +84,7 @@ func (c *drainConn) idle() bool {
 	return true
 }
 
-// busy marks that the first byte of a command has arrived; a drain lets the
+// busy marks that the first byte of a command has been read; a drain lets the
 // command arrive in full and finish. A drain that began after that byte was read
 // has already set a past read deadline; clear it, since the rest of the command
 // is still to be read.
