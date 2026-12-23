@@ -57,6 +57,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate fails verification. Only this line is rate-limited; the per-connection
   "setup failed" line and the counter still record every failure.
 
+### Fixed (both protocols)
+
+- `SHADOW_FILTER_SQL_OPERATIONS` misread reads whose comments held a `;` or a
+  quote: the read was split into fragments with unknown operations, which include
+  mode filtered, so these reads were never mirrored. The statement splitter now
+  skips `-- ` and `/* */` comments (hints included), so these reads are mirrored.
+- Only comments that MySQL, StarRocks and PostgreSQL all skip are skipped: `--`
+  needs a following space or control character and runs to the next LF, and `#`
+  is not a comment. Where the dialects disagree (a MySQL executable comment `/*!`
+  or `/*M!`, a `/*` inside a block comment, a possible PostgreSQL dollar-quoted
+  string `$$` or `$tag$`, an unterminated `/*`, or a CR not followed by LF inside
+  a `--` comment, where StarRocks and PostgreSQL end the comment and MySQL does
+  not), the query is split as before, without comment handling.
+- A line comment between keywords no longer changes the operation:
+  `INSERT -- x` + newline + `OVERWRITE t ...` is now `INSERT_OVERWRITE`, as without
+  the comment (it was `INSERT`). This can change what exclude mode matches.
+
 ### Fixed (MySQL path)
 
 - Auth switch requests on the client-TLS path were forwarded with the wrong sequence
