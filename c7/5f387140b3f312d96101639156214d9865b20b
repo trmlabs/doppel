@@ -1,0 +1,54 @@
+metrics.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 151-159,263
+pg_main.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 44,67-69,122,133,203
+main.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 31-33,52,84-86,139-140,153,198
+drain.go
+  s_569d5d4ed62bad::t_8edd950e475e4d 1-31,34-78,80-88,90-134,136-212
+  s_569d5d4ed62bad::t_11cb8e76426ee5 32-33,79,89,135
+drain_test.go
+  s_569d5d4ed62bad::t_65c6e167d3f490 569-570,572-573
+  s_569d5d4ed62bad::t_b5d85a3e3f9a68 1-281,283-568,571,574-577,583-612
+  s_569d5d4ed62bad::t_71957f829ac7a2 282,578-582
+proxy.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 27,42,106-110,142,146-147,150,551-554,562-564,567,569,743-744,761-763
+config_test.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 238-250
+config.go
+  s_0ce3b58ebb04a6::t_72f40ebaa42c1a 64-66,151
+CHANGELOG.md
+  s_569d5d4ed62bad::t_6c364ee18d2f2d 10-31
+README.md
+  s_569d5d4ed62bad::t_6dc38bebe95fd4 98,240-255
+docs/POSTGRES.md
+  s_569d5d4ed62bad::t_b487bc764165a2 57
+docs/STARROCKS.md
+  s_569d5d4ed62bad::t_0bcaa93ac8a9a4 91-92
+pg_proxy.go
+  s_569d5d4ed62bad::t_733e97def1bf58 51,60,64-65,81-83,88-92,140-147,311-315,318,321-323,325,393,396
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "c75f387140b3f312d96101639156214d9865b20b",
+  "prompts": {},
+  "sessions": {
+    "s_0ce3b58ebb04a6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bcd22d92-0493-4df7-b311-3dce6fa63c47",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    },
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
