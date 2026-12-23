@@ -10,15 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added (both protocols)
 
 - Graceful drain on SIGTERM/SIGINT. The proxy stops accepting, `/ready` answers 503
-  (`/health` is unchanged), commands already sent to the primary finish and their
+  (`/health` is unchanged), commands that have started to arrive finish and their
   responses reach the client, and each client connection is closed at its next idle
   point between commands (pgwire: after a ReadyForQuery, never inside a
   Parse...Sync pipeline). Connections still open after
-  `SHUTDOWN_DRAIN_TIMEOUT_MS` (default 25000) are force-closed and the process
-  exits. A negative value, or one too large for a Go duration, fails startup.
-  Queued shadow commands are not waited for: they are dropped at exit, and the
-  count is logged. Previously the process exited at once, cutting every open
-  client connection and in-flight query.
+  `SHUTDOWN_DRAIN_TIMEOUT_MS` (default 25000) are force-closed; a negative value,
+  or one too large for a Go duration, fails startup. The counts are logged, the
+  query log is flushed, and the process exits, so the termination grace period
+  must cover the drain and the flush. A second signal during the drain ends the
+  process at once. Queued shadow commands are not waited for: they are dropped at
+  exit, and the count is logged. Previously the process exited at once, cutting
+  every open client connection and in-flight query.
 
 ### Changed (pgwire path)
 

@@ -24,7 +24,7 @@ type clientDrainer struct {
 	mu       sync.Mutex
 	draining bool
 	conns    map[*drainConn]struct{}
-	drained  int           // connections closed between commands since the drain began
+	drained  int           // connections closed since the drain began, other than by the timeout
 	forced   int           // connections force-closed at the drain timeout
 	allDone  chan struct{} // closed once draining and no tracked connection is left
 }

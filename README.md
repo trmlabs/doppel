@@ -245,12 +245,20 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 On SIGTERM or SIGINT the proxy:
 
 1. Stops accepting connections and answers `/ready` with 503 (`/health` stays 200).
-2. Lets each command already sent to the primary finish and relays its full response, then closes that client connection at its next idle point between commands. Idle connections are closed at once. On the pgwire path a connection is idle only after a ReadyForQuery, so an extended-protocol pipeline (Parse ... Sync) is never cut. A connection that falls back to a raw copy (pgwire `COPY`) has no idle point and runs until the timeout.
-3. Force-closes the connections still open after `SHUTDOWN_DRAIN_TIMEOUT_MS`, logs how many connections drained and how many were forced, and exits. Queued shadow commands are dropped; the shadow never delays the drain.
+2. Lets each command that has started to arrive finish: the rest of the command is read and sent to the primary, and the full response is relayed. It then closes that client connection at its next idle point between commands. Idle connections are closed at once. On the pgwire path a connection is idle only after a ReadyForQuery, so an extended-protocol pipeline (Parse ... Sync) is never cut. A connection that falls back to a raw copy (pgwire `COPY`) has no idle point and runs until the timeout.
+3. Force-closes the connections still open after `SHUTDOWN_DRAIN_TIMEOUT_MS` and logs `Shutdown drain complete: ...` with how many connections closed between commands and how many were force-closed. Queued shadow commands are dropped; the shadow never delays the drain.
+4. Flushes the query log, when query logging is on, and exits.
 
-An open transaction is not waited for: a client between two statements of a transaction is closed like any idle client, and the primary rolls the transaction back.
+A second SIGTERM or SIGINT during the drain ends the process at once.
 
-In Kubernetes, `terminationGracePeriodSeconds` counts from the start of the pod's termination and includes any `preStop` hook, so it should be at least the `preStop` duration plus `SHUTDOWN_DRAIN_TIMEOUT_MS` plus a few seconds; otherwise the kubelet kills the process mid-drain. For example, a 10 s `preStop` sleep with the default 25 s drain needs about 40 s.
+Known edges:
+
+- A command is waited for once its first byte has reached the proxy (with client TLS, once its first TLS record has arrived in full). A command with no byte at the proxy yet when the drain begins is not waited for: its connection is closed as idle.
+- An open transaction is not waited for: a client between two statements of a transaction is closed like any idle client, and the primary rolls the transaction back.
+- The drained count in the log line includes connections that closed during the drain for other reasons, such as a client disconnecting. With `SHUTDOWN_DRAIN_TIMEOUT_MS=0` both counts are approximate: idle connections that are already closing can be counted as force-closed.
+- MySQL `LOAD DATA LOCAL INFILE` is not relayed correctly (an existing limitation, see [StarRocks known edges](docs/STARROCKS.md#known-edges)): the proxy reads the file upload as new commands, so a drain can close such a session mid-upload or hold it until the timeout.
+
+In Kubernetes, `terminationGracePeriodSeconds` counts from the start of the pod's termination and includes any `preStop` hook. Set it to at least the `preStop` duration plus `SHUTDOWN_DRAIN_TIMEOUT_MS` plus the final query-log flush (when query logging is on) plus a few seconds; otherwise the kubelet kills the process mid-drain or mid-flush. For example, a 10 s `preStop` sleep with the default 25 s drain needs about 40 s, plus the flush time.
 
 ### Query logging
 
