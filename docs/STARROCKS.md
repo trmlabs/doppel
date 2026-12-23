@@ -88,6 +88,8 @@ When a client disconnects, the shadow worker performs a graceful drain to ensure
 
 This ensures accurate query counting — every query sent to primary is also sent to shadow, with no queries lost due to connection cleanup races.
 
+This drain is per client connection. When the proxy process itself shuts down (SIGTERM/SIGINT), client connections are drained as described in the README's [Shutdown](../README.md#shutdown) section, and shadow commands still queued at exit are dropped.
+
 ## How TLS works
 
 The proxy implements MySQL protocol SSL upgrade following the same pattern as StarRocks FE:
@@ -134,7 +136,7 @@ The shadow connection is dialed and authenticated in the background once the cli
 
 Before upgrading, check for clients that use server-side prepared statements, `LOAD DATA LOCAL INFILE` or `COM_CHANGE_USER`.
 
-- Server-side prepared statements (`COM_STMT_PREPARE` responses), `LOAD DATA LOCAL INFILE` uploads and `COM_CHANGE_USER` when the server switches auth plugin are not relayed correctly through the proxy in MySQL mode: only the first packet of a prepare response is forwarded, file data is read as commands, and an auth switch request after `COM_CHANGE_USER` is read as the end of the response, so the session stalls or desyncs. This already applied to sessions with a healthy shadow; it also applies to sessions whose shadow is unavailable (there is no raw byte-copy fallback).
+- Server-side prepared statements (`COM_STMT_PREPARE` responses), `LOAD DATA LOCAL INFILE` uploads and `COM_CHANGE_USER` when the server switches auth plugin are not relayed correctly through the proxy in MySQL mode: only the first packet of a prepare response is forwarded, file data is read as commands, and an auth switch request after `COM_CHANGE_USER` is read as the end of the response, so the session stalls or desyncs. This already applied to sessions with a healthy shadow; it also applies to sessions whose shadow is unavailable (there is no raw byte-copy fallback). A shutdown drain can close a `LOAD DATA LOCAL INFILE` session mid-upload, or hold it until `SHUTDOWN_DRAIN_TIMEOUT_MS`.
 - Text-protocol `COM_QUERY` traffic is relayed correctly: result sets, OK and ERR responses, multi-statement queries, a result set that ends in an ERR after its rows, and rows of 16 MiB or more split across wire packets.
 - The 16 MiB continuation handling covers row packets only. Column-definition packets of 16 MiB or more are not handled.
 - The pgwire path still sets up its shadow connection synchronously, bounded by its 10 s connect timeout.

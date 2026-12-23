@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/tls"
@@ -48,6 +49,7 @@ type PgProxy struct {
 	listenerTLS *tls.Config  // nil → client TLS not terminated
 	backendTLS  *tls.Config  // nil → backend dialed plaintext
 	queryFilter *QueryFilter // nil → mirror every SQL-carrying frame to the shadow
+	drainer     *clientDrainer
 }
 
 func NewPgProxy(config *Config, listenerTLS, backendTLS *tls.Config) *PgProxy {
@@ -56,16 +58,17 @@ func NewPgProxy(config *Config, listenerTLS, backendTLS *tls.Config) *PgProxy {
 		primaryAddr: fmt.Sprintf("%s:%s", config.PrimaryHost, config.PrimaryPort),
 		listenerTLS: listenerTLS,
 		backendTLS:  backendTLS,
+		drainer:     newClientDrainer(),
 	}
 }
 
-// Start begins accepting connections. Blocks until ctx is cancelled.
+// Start begins accepting connections. Blocks until ctx is cancelled and the
+// client connections are drained (see serveClients).
 func (p *PgProxy) Start(ctx context.Context, logger *QueryLogger) error {
 	listener, err := net.Listen("tcp", p.config.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("failed to start listener: %w", err)
 	}
-	defer listener.Close()
 
 	log.Printf("PgProxy listening on %s", p.config.ListenAddr)
 	log.Printf("Primary: %s", p.primaryAddr)
@@ -76,28 +79,18 @@ func (p *PgProxy) Start(ctx context.Context, logger *QueryLogger) error {
 		log.Printf("Query logging enabled (GCS bucket: %s)", logger.bucket)
 	}
 
-	go func() {
-		<-ctx.Done()
-		listener.Close()
-	}()
-
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				log.Printf("Accept error: %v", err)
-				continue
-			}
-		}
-		go p.handleConnection(conn, logger)
-	}
+	return serveClients(ctx, listener, p.drainer, p.config.ShutdownDrainTimeout, func(conn net.Conn) {
+		p.handleConnection(conn, logger)
+	})
 }
 
 func (p *PgProxy) handleConnection(client net.Conn, logger *QueryLogger) {
 	defer client.Close()
+	dc, ok := p.drainer.track(client)
+	if !ok {
+		return // accepted just as shutdown began
+	}
+	defer dc.release()
 	activeConnections.Inc()
 	totalConnections.Inc()
 	defer activeConnections.Dec()
@@ -145,7 +138,14 @@ func (p *PgProxy) handleConnection(client net.Conn, logger *QueryLogger) {
 		defer shadow.Close()
 	}
 
-	p.runQueryLoop(clientConn, primaryConn, clientAddr, logger, shadow)
+	p.runQueryLoop(clientConn, primaryConn, clientAddr, logger, shadow, dc)
+
+	// Release the primary and client before the deferred shadow drain, which can
+	// wait for queued frames, so the shadow never holds up a client or the
+	// shutdown drain. The deferred Closes and release are no-ops.
+	_ = primaryConn.Close()
+	_ = clientConn.Close()
+	dc.release()
 }
 
 // startShadowWorker dials + auths the shadow backend (best-effort). Returns nil if
@@ -309,12 +309,28 @@ const pgStickyStmtMapCap = 4096
 // Messages that don't trigger a response (Parse, Bind, Execute alone, Describe,
 // Close, Flush) are forwarded without waiting; their timing is reported as just
 // the write latency (essentially zero).
-func (p *PgProxy) runQueryLoop(client, primary net.Conn, clientAddr string, logger *QueryLogger, shadow *PgShadowWorker) {
+//
+// The connection is idle on dc only after a ReadyForQuery, never inside an
+// extended-protocol pipeline (Parse ... Sync); once shutdown begins the loop
+// returns at the next idle point.
+func (p *PgProxy) runQueryLoop(client, primary net.Conn, clientAddr string, logger *QueryLogger, shadow *PgShadowWorker, dc *drainConn) {
 	// Sticky-stmt tracking; see shouldMirrorPgFrame for the policy.
 	filteredStmtNames := map[string]struct{}{}
+	inPipeline := false // frames forwarded since the last ReadyForQuery
 
 	for {
-		msg, err := ReadMessage(client)
+		if !inPipeline && !dc.idle() {
+			return // shutting down: close between commands
+		}
+		// Read the message type while idle, then mark the connection busy, so a
+		// drain that begins while the rest of the message is arriving lets it finish.
+		var msgType [1]byte
+		_, err := io.ReadFull(client, msgType[:])
+		dc.busy()
+		var msg *PgPacket
+		if err == nil {
+			msg, err = ReadMessage(io.MultiReader(bytes.NewReader(msgType[:]), client))
+		}
 		if err != nil {
 			if err != io.EOF {
 				debugf(p.config, "PgProxy: client read err: %v", err)
@@ -382,8 +398,10 @@ func (p *PgProxy) runQueryLoop(client, primary net.Conn, clientAddr string, logg
 		// Only Query and Sync trigger a server response that ends in ReadyForQuery.
 		if msg.Type != pgMsgQuery && msg.Type != pgMsgSync {
 			p.logEntry(logger, req, int64(nWritten), 0, time.Since(start), nil)
+			inPipeline = true
 			continue
 		}
+		inPipeline = false
 
 		bytesRecv, copyMode, rerr := p.forwardResponseUntilReady(primary, client)
 		duration := time.Since(start)

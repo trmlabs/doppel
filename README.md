@@ -236,6 +236,33 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 | `SHADOW_RESPONSE_DRAIN_TIMEOUT_MS` | Per-read timeout when draining shadow response | `100` |
 | `SHADOW_HANDSHAKE_TIMEOUT_MS` | (mysql) Deadline for the shadow dial + TLS + auth, which runs in the background so the client never waits for it (it also replaces the dial's former fixed 10 s timeout). Commands issued meanwhile queue up to `SHADOW_QUEUE_SIZE`. On expiry that client continues without shadow. `0` uses the default (unlike `MYSQL_HANDSHAKE_TIMEOUT_MS`, it cannot be disabled); negative fails startup. | `5000` |
 
+### Shutdown
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | After SIGTERM/SIGINT, how long open client connections get to finish their current command before they are force-closed. Not related to `SHADOW_DRAIN_TIMEOUT_MS`. `0` closes idle connections and force-closes the rest at once. A negative value, or one larger than the largest Go duration (about 292 years), fails startup; a non-numeric value, or one too large for an int, logs a warning and uses the default, as for every other integer variable. | `25000` |
+
+On SIGTERM or SIGINT the proxy:
+
+1. Stops accepting connections and answers `/ready` with 503 (`/health` stays 200).
+2. Lets each command the proxy has started to read finish: the rest of the command is read and sent to the primary, and the full response is relayed. It then closes that client connection at its next idle point between commands. Idle connections are closed at once. On the pgwire path a connection is idle only after a ReadyForQuery, so an extended-protocol pipeline (Parse ... Sync) is never cut. A connection that falls back to a raw copy (pgwire `COPY`) has no idle point and runs until the timeout.
+3. Force-closes the connections still open after `SHUTDOWN_DRAIN_TIMEOUT_MS` and logs `Shutdown drain complete: ...` with how many connections closed between commands and how many were force-closed. Queued shadow commands are not waited for: those not yet sent when the process exits are dropped. The shadow never delays the drain.
+4. Flushes the query log, when query logging is on, and exits.
+
+A second SIGTERM or SIGINT during the drain ends the process at once.
+
+Known edges:
+
+- A command is waited for once its first byte has been read by the proxy (with client TLS, once its first TLS record has been read in full). Bytes still in the kernel's receive buffer when the drain begins are not read, because Go checks the read deadline before it reads the socket: that command is not waited for, and its connection is closed as idle.
+- Commands sent ahead are not waited for. A client that sends a later command or batch before the earlier reply arrives (MySQL send-ahead, pgwire pipeline mode with several Syncs) gets the earlier replies. At the next idle point the proxy then discards the later command, including any part of it already read, and closes the connection. The client may see EOF or a connection reset (Linux sends a reset when unread bytes remain). The later command never reaches the primary.
+- A connection still in its login phase when shutdown begins finishes the login and is then closed at its first idle point. A client that stalls during login holds the drain: on MySQL until `MYSQL_HANDSHAKE_TIMEOUT_MS` expires (or, when it is `0`, until the drain timeout); on pgwire, where startup and authentication have no deadline, until the drain timeout.
+- A query cancel that needs a new connection is refused during the drain, because the listener is closed: a pgwire CancelRequest, or a MySQL `KILL QUERY` sent through the proxy on a second connection. The query runs on, and its client connection stays open until the query finishes or the drain timeout force-closes it.
+- An open transaction is not waited for: a client between two statements of a transaction is closed like any idle client, and the primary rolls the transaction back.
+- The drained count in the log line includes connections that closed during the drain for other reasons, such as a client disconnecting. With `SHUTDOWN_DRAIN_TIMEOUT_MS=0` both counts are approximate: idle connections that are already closing can be counted as force-closed.
+- MySQL `LOAD DATA LOCAL INFILE` is not relayed correctly (an existing limitation, see [StarRocks known edges](docs/STARROCKS.md#known-edges)): the proxy reads the file upload as new commands, so a drain can close such a session mid-upload or hold it until the timeout.
+
+In Kubernetes, `terminationGracePeriodSeconds` counts from the start of the pod's termination and includes any `preStop` hook. Set it to at least the `preStop` duration plus `SHUTDOWN_DRAIN_TIMEOUT_MS` plus the final query-log flush (when query logging is on) plus a few seconds; otherwise the kubelet kills the process mid-drain or mid-flush. For example, a 10 s `preStop` sleep with the default 25 s drain needs about 40 s, plus the flush time.
+
 ### Query logging
 
 | Variable | Description | Default |

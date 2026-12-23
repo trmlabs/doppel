@@ -3,7 +3,9 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -61,6 +63,12 @@ type Config struct {
 	ShadowFilterSQLOperations []string // SQL operation types to filter: SELECT, INSERT_OVERWRITE, SUBMIT_TASK, etc.
 	ShadowFilterPatterns      []string // Regex patterns matched against full query text
 	ShadowSampleRate          float64  // 0.0 to 1.0 — fraction of queries to shadow (1.0 = all)
+	// Shutdown: SHUTDOWN_DRAIN_TIMEOUT_MS as read. main validates it with
+	// shutdownDrainTimeout into ShutdownDrainTimeout: how long open client
+	// connections get to reach an idle point after SIGTERM/SIGINT before they are
+	// force-closed.
+	ShutdownDrainTimeoutMS int
+	ShutdownDrainTimeout   time.Duration
 	// Debug logging
 	DebugLog bool // Enable verbose per-connection trace logging (DEBUG_LOG=true)
 }
@@ -145,9 +153,21 @@ func loadConfig() *Config {
 		ShadowFilterSQLOperations: getEnvList("SHADOW_FILTER_SQL_OPERATIONS", nil),
 		ShadowFilterPatterns:      getEnvList("SHADOW_FILTER_PATTERNS", nil),
 		ShadowSampleRate:          getEnvFloat("SHADOW_SAMPLE_RATE", 1.0),
+		ShutdownDrainTimeoutMS:    getEnvInt("SHUTDOWN_DRAIN_TIMEOUT_MS", 25000),
 		// Debug logging (off by default; enable with DEBUG_LOG=true for per-connection traces)
 		DebugLog: getEnv("DEBUG_LOG", "false") == "true",
 	}
+}
+
+// shutdownDrainTimeout converts SHUTDOWN_DRAIN_TIMEOUT_MS to a duration. It
+// rejects a negative value, and checks the range before multiplying so a value
+// too large for a time.Duration fails instead of wrapping around.
+func shutdownDrainTimeout(ms int) (time.Duration, error) {
+	const maxMS = math.MaxInt64 / int64(time.Millisecond)
+	if ms < 0 || int64(ms) > maxMS {
+		return 0, fmt.Errorf("SHUTDOWN_DRAIN_TIMEOUT_MS must be between 0 and %d, got %d", maxMS, ms)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 func getEnv(key, defaultValue string) string {

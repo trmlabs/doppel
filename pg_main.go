@@ -12,10 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
-	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -41,6 +38,7 @@ func runPostgresProxy(config *Config) {
 	if msg := pgShadowTLSSettingsWarning(config); msg != "" {
 		log.Print(msg)
 	}
+	log.Printf("  Shutdown Drain Timeout: %v", config.ShutdownDrainTimeout)
 	log.Printf("  Query Log GCS Bucket: %s", config.QueryLogGCSBucket)
 	if config.QueryLogGCSBucket != "" {
 		log.Printf("  Query Log GCS Prefix:   %s", config.QueryLogGCSPrefix)
@@ -62,6 +60,9 @@ func runPostgresProxy(config *Config) {
 	if config.ShadowHost != "" {
 		shadowAddr = net.JoinHostPort(config.ShadowHost, config.ShadowPort)
 	}
+
+	// Shared with the proxy so /ready reports not-ready once shutdown begins.
+	drainer := newClientDrainer()
 
 	// 10s health probes feed primary_up / shadow_up gauges for alerting.
 	var (
@@ -115,7 +116,7 @@ func runPostgresProxy(config *Config) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("OK"))
 		})
-		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/ready", notReadyWhileDraining(drainer, func(w http.ResponseWriter, r *http.Request) {
 			healthMu.RLock()
 			ok := primaryHealthy
 			healthMu.RUnlock()
@@ -126,7 +127,7 @@ func runPostgresProxy(config *Config) {
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintf(w, `{"primary": true}`)
-		})
+		}))
 		mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 			healthMu.RLock()
 			primaryOK := primaryHealthy
@@ -196,17 +197,12 @@ func runPostgresProxy(config *Config) {
 
 	proxy := NewPgProxy(config, listenerTLSConfig, backendTLSConfig)
 	proxy.queryFilter = queryFilter
+	proxy.drainer = drainer
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		log.Println("Shutting down...")
-		cancel()
-	}()
+	cancelOnSignal(cancel)
 
 	if err := proxy.Start(ctx, queryLogger); err != nil {
 		cancel()

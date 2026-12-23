@@ -54,6 +54,7 @@ Backend / listener (shared with the MySQL path; defaults differ when `PROTOCOL=p
 | `QUERY_LOG_BATCH_SIZE` | `1000` | Max entries before forced flush. |
 | `QUERY_LOG_BUFFER_SIZE` | `10000` | In-memory channel buffer size. |
 | `DEBUG_LOG` | `false` | Verbose per-connection traces. Off by default. |
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | `25000` | After SIGTERM/SIGINT, time for open clients to reach ReadyForQuery before they are force-closed. A connection is never closed inside a Parse...Sync pipeline. See the README's [Shutdown](../README.md#shutdown) section. |
 
 Shadow worker tunables (also used by the MySQL path):
 
