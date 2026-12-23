@@ -208,8 +208,8 @@ func serveClients(ctx context.Context, listener net.Listener, d *clientDrainer, 
 			case <-ctx.Done():
 				d.begin()
 				drained, forced := d.wait(timeout)
-				log.Printf("Shutdown drain complete: %d client connection(s) closed between commands, %d force-closed after %v; %d queued shadow command(s) dropped",
-					drained, forced, timeout, getQueueDepth()+getPgShadowQueueDepth())
+				log.Printf("Shutdown drain complete: %d client connection(s) closed between commands, %d force-closed after %v",
+					drained, forced, timeout)
 				return nil
 			default:
 				log.Printf("Accept error: %v", err)

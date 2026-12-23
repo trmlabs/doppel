@@ -18,9 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or one too large for a Go duration, fails startup. The counts are logged, the
   query log is flushed, and the process exits, so the termination grace period
   must cover the drain and the flush. A second signal during the drain ends the
-  process at once. Queued shadow commands are not waited for: they are dropped at
-  exit, and the count is logged. Previously the process exited at once, cutting
-  every open client connection and in-flight query.
+  process at once. Queued shadow commands are not waited for: those not yet sent
+  are dropped at exit. Previously the process exited at once, cutting every open
+  client connection and in-flight query.
 
 ### Changed (pgwire path)
 
