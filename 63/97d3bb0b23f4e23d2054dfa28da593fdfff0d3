@@ -1,0 +1,27 @@
+CHANGELOG.md
+  s_569d5d4ed62bad::t_bc911435b3f998 18-21
+README.md
+  s_569d5d4ed62bad::t_c109fb0c3dfd2c 243
+config.go
+  s_569d5d4ed62bad::t_a9b2a906739633 6,8,66-71,156,162-172
+config_test.go
+  s_569d5d4ed62bad::t_ef5ffb56a30a23 4,6,243-244,249-282
+main.go
+  s_569d5d4ed62bad::t_086dd99a270203 31-33,35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "6397d3bb0b23f4e23d2054dfa28da593fdfff0d3",
+  "prompts": {},
+  "sessions": {
+    "s_569d5d4ed62bad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "97c82006-c16c-4a2e-b827-83dcb27bef5f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dora Chiruvella <dora.chiruvella@trmlabs.com>"
+    }
+  }
+}
