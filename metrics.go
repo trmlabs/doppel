@@ -148,6 +148,15 @@ var (
 			Help: "Total number of connections successfully mirroring to shadow",
 		},
 	)
+	// shutdownConnections counts client connections closed by the shutdown drain:
+	// "drained" closed between commands, "forced" still open at SHUTDOWN_DRAIN_TIMEOUT_MS.
+	shutdownConnections = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "shadow_proxy_shutdown_connections_total",
+			Help: "Client connections closed during the shutdown drain, by result",
+		},
+		[]string{"result"}, // "drained", "forced"
+	)
 	// Shadow filter metrics
 	shadowFilteredTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -251,6 +260,7 @@ func init() {
 	prometheus.MustRegister(shadowDropped)
 	prometheus.MustRegister(totalConnections)
 	prometheus.MustRegister(connectionsWithShadow)
+	prometheus.MustRegister(shutdownConnections)
 	// Shadow filter metrics
 	prometheus.MustRegister(shadowFilteredTotal)
 	// MySQL command metrics

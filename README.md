@@ -95,6 +95,7 @@ All metrics use the `shadow_proxy_` prefix. The tables below cover the shared co
 | `shadow_proxy_queue_drops_total` | Queries dropped due to full shadow queue |
 | `shadow_proxy_queue_depth` | Current queue depth (sum across all workers) |
 | `shadow_proxy_shadow_dropped_total` | Queries dropped before reaching the shadow (labels: `reason=conn_dead\|init_failed\|...`) |
+| `shadow_proxy_shutdown_connections_total` | Client connections closed by the shutdown drain (labels: `result=drained\|forced`). See [Shutdown](#shutdown) |
 
 ## Query logging (GCS → BigQuery)
 
@@ -235,6 +236,22 @@ The variables below apply to both protocols, except where labeled. Defaults can 
 | `SHADOW_DRAIN_TIMEOUT_MS` | Timeout for draining queue on client disconnect | `60000` |
 | `SHADOW_RESPONSE_DRAIN_TIMEOUT_MS` | Per-read timeout when draining shadow response | `100` |
 | `SHADOW_HANDSHAKE_TIMEOUT_MS` | (mysql) Deadline for the shadow dial + TLS + auth, which runs in the background so the client never waits for it (it also replaces the dial's former fixed 10 s timeout). Commands issued meanwhile queue up to `SHADOW_QUEUE_SIZE`. On expiry that client continues without shadow. `0` uses the default (unlike `MYSQL_HANDSHAKE_TIMEOUT_MS`, it cannot be disabled); negative fails startup. | `5000` |
+
+### Shutdown
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | After SIGTERM/SIGINT, how long open client connections get to finish their current command before they are force-closed. Not related to `SHADOW_DRAIN_TIMEOUT_MS`. `0` closes idle connections and force-closes the rest at once; negative fails startup. | `25000` |
+
+On SIGTERM or SIGINT the proxy:
+
+1. Stops accepting connections and answers `/ready` with 503 (`/health` stays 200).
+2. Lets each command already sent to the primary finish and relays its full response, then closes that client connection at its next idle point between commands. Idle connections are closed at once. On the pgwire path a connection is idle only after a ReadyForQuery, so an extended-protocol pipeline (Parse ... Sync) is never cut. A connection that falls back to a raw copy (pgwire `COPY`) has no idle point and runs until the timeout.
+3. Force-closes the connections still open after `SHUTDOWN_DRAIN_TIMEOUT_MS`, logs how many connections drained and how many were forced, and exits. Queued shadow commands are dropped; the shadow never delays the drain.
+
+An open transaction is not waited for: a client between two statements of a transaction is closed like any idle client, and the primary rolls the transaction back.
+
+In Kubernetes, `terminationGracePeriodSeconds` counts from the start of the pod's termination and includes any `preStop` hook, so it should be at least the `preStop` duration plus `SHUTDOWN_DRAIN_TIMEOUT_MS` plus a few seconds; otherwise the kubelet kills the process mid-drain. For example, a 10 s `preStop` sleep with the default 25 s drain needs about 40 s.
 
 ### Query logging
 

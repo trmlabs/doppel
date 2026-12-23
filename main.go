@@ -28,6 +28,9 @@ func main() {
 	if config.PrimaryHost == "" {
 		log.Fatal("PRIMARY_HOST is required")
 	}
+	if config.ShutdownDrainTimeout < 0 {
+		log.Fatalf("SHUTDOWN_DRAIN_TIMEOUT_MS must be >= 0, got %d", config.ShutdownDrainTimeout.Milliseconds())
+	}
 
 	// Dispatch on protocol. Both paths support shadow mirroring; the pg path
 	// is run from runPostgresProxy in pg_main.go.
@@ -46,6 +49,7 @@ func main() {
 	log.Printf("  Shadow Read Timeout: %v", config.ShadowReadTimeout)
 	log.Printf("  Shadow Drain Timeout: %v", config.ShadowDrainTimeout)
 	log.Printf("  Shadow Response Drain Timeout: %v", config.ShadowResponseDrainTimeout)
+	log.Printf("  Shutdown Drain Timeout: %v", config.ShutdownDrainTimeout)
 	log.Printf("  TLS Enabled (client): %v", config.TLSEnabled)
 	log.Printf("  Shadow TLS Enabled: %v", config.ShadowTLSEnabled)
 	if config.ShadowTLSEnabled {
@@ -76,6 +80,9 @@ func main() {
 
 	primaryAddr := net.JoinHostPort(config.PrimaryHost, config.PrimaryPort)
 	shadowAddr := net.JoinHostPort(config.ShadowHost, config.ShadowPort)
+
+	// Shared with the proxy so /ready reports not-ready once shutdown begins.
+	drainer := newClientDrainer()
 
 	// Background health checker
 	go func() {
@@ -129,8 +136,8 @@ func main() {
 			w.Write([]byte("OK"))
 		})
 
-		// Readiness probe - primary must be reachable
-		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		// Readiness probe - primary must be reachable and not shutting down
+		mux.HandleFunc("/ready", notReadyWhileDraining(drainer, func(w http.ResponseWriter, r *http.Request) {
 			healthMu.RLock()
 			isPrimaryUp := primaryHealthy
 			isShadowUp := shadowHealthy
@@ -143,7 +150,7 @@ func main() {
 			}
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprintf(w, `{"primary": true, "shadow": %v}`, isShadowUp)
-		})
+		}))
 
 		// Detailed status endpoint
 		mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +195,7 @@ func main() {
 		log.Fatalf("Failed to create proxy: %v", err)
 	}
 	proxy.queryFilter = queryFilter
+	proxy.drainer = drainer
 
 	// Initialize query logger if GCS bucket is configured
 	var queryLogger *QueryLogger

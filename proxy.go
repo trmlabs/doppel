@@ -24,6 +24,7 @@ type TCPProxy struct {
 	primaryTLSConfig *tls.Config  // TLS config for the primary connection (proxy as client); nil = plain TCP
 	shadowTLSConfig  *tls.Config  // TLS config for shadow connections (proxy as client)
 	queryFilter      *QueryFilter // Optional filter for selective shadow mirroring (nil = mirror all)
+	drainer          *clientDrainer
 }
 
 // NewTCPProxy creates a TCP-level proxy with optional TLS support
@@ -38,6 +39,7 @@ func NewTCPProxy(config *Config) (*TCPProxy, error) {
 		config:      config,
 		primaryAddr: fmt.Sprintf("%s:%s", config.PrimaryHost, config.PrimaryPort),
 		shadowAddr:  fmt.Sprintf("%s:%s", config.ShadowHost, config.ShadowPort),
+		drainer:     newClientDrainer(),
 	}
 
 	// Load TLS config for client connections (proxy as server)
@@ -101,6 +103,11 @@ func (p *TCPProxy) dialShadow() (net.Conn, error) {
 func (p *TCPProxy) handleConnection(clientConn net.Conn, logger *QueryLogger) {
 	debugf(p.config, "handleConnection: new connection from %s, TLS=%v", clientConn.RemoteAddr(), p.tlsConfig != nil)
 	defer clientConn.Close()
+	dc, ok := p.drainer.track(clientConn)
+	if !ok {
+		return // accepted just as shutdown began
+	}
+	defer dc.release()
 	activeConnections.Inc()
 	totalConnections.Inc()
 	defer activeConnections.Dec()
@@ -132,13 +139,15 @@ func (p *TCPProxy) handleConnection(clientConn net.Conn, logger *QueryLogger) {
 	shadowWorker.Start()
 	defer shadowWorker.Close()
 
-	p.proxyWithMirrorWorker(clientConn, primaryConn, shadowWorker, logger)
+	p.proxyWithMirrorWorker(clientConn, primaryConn, shadowWorker, logger, dc)
 	debugf(p.config, "handleConnection: proxy session ended")
 
 	// Release the primary and client before the deferred shadow drain, which can
-	// wait for shadow setup and queued commands. The deferred Closes are no-ops.
+	// wait for shadow setup and queued commands, so the shadow never holds up a
+	// client or the shutdown drain. The deferred Closes and release are no-ops.
 	_ = primaryConn.Close()
 	_ = clientConn.Close()
+	dc.release()
 }
 
 // maxAuthRounds bounds the auth exchange (auth switch, auth-more-data) so a
@@ -539,7 +548,10 @@ func (p *TCPProxy) authenticateWithShadow(shadowConn net.Conn) (net.Conn, error)
 // Each client gets exactly one shadow connection with a bounded queue for backpressure.
 // IMPORTANT: This function reads complete MySQL packets and uses protocol-aware response
 // reading to measure accurate per-query timing for the primary cluster.
-func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker *ShadowWorker, logger *QueryLogger) {
+//
+// Between commands the connection is marked idle on dc; once shutdown begins the
+// loop returns there, after the previous response was fully relayed.
+func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker *ShadowWorker, logger *QueryLogger, dc *drainConn) {
 	clientReader := NewMySQLPacketReader(client)
 	primaryReader := NewMySQLPacketReader(primary)
 	clientAddr := client.RemoteAddr().String()
@@ -547,10 +559,14 @@ func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker 
 	// Single goroutine handles the full request-response cycle for accurate timing.
 	// MySQL is strictly request-response over a single connection, so this is safe.
 	for {
+		if !dc.idle() {
+			return // shutting down: close between commands
+		}
 		// Read a complete MySQL packet from client (handles TCP fragmentation)
 		packet, err := clientReader.ReadMultiPacket()
+		dc.busy()
 		if err != nil {
-			if err != io.EOF {
+			if err != io.EOF && !dc.draining() {
 				log.Printf("Client read error: %v", err)
 			}
 			return
@@ -724,13 +740,13 @@ func (p *TCPProxy) logFilteredShadow(logger *QueryLogger, req QueryRequest, filt
 	})
 }
 
-// Start starts the TCP proxy server
+// Start starts the TCP proxy server. It returns once ctx is cancelled and the
+// client connections are drained (see serveClients).
 func (p *TCPProxy) Start(ctx context.Context, logger *QueryLogger) error {
 	listener, err := net.Listen("tcp", p.config.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("failed to start listener: %w", err)
 	}
-	defer listener.Close()
 
 	if p.tlsConfig != nil {
 		log.Printf("Shadow proxy listening on %s (TLS termination enabled)", p.config.ListenAddr)
@@ -742,23 +758,7 @@ func (p *TCPProxy) Start(ctx context.Context, logger *QueryLogger) error {
 		log.Printf("Query logging enabled (GCS bucket: %s)", logger.bucket)
 	}
 
-	go func() {
-		<-ctx.Done()
-		listener.Close()
-	}()
-
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				log.Printf("Accept error: %v", err)
-				continue
-			}
-		}
-
-		go p.handleConnection(conn, logger)
-	}
+	return serveClients(ctx, listener, p.drainer, p.config.ShutdownDrainTimeout, func(conn net.Conn) {
+		p.handleConnection(conn, logger)
+	})
 }

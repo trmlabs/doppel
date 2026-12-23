@@ -235,3 +235,16 @@ func TestShadowHandshakeTimeoutConfig(t *testing.T) {
 		t.Errorf("ShadowHandshakeTimeout = %v, want 750ms", cfg.ShadowHandshakeTimeout)
 	}
 }
+
+func TestShutdownDrainTimeoutConfig(t *testing.T) {
+	cfg := loadConfig()
+	if cfg.ShutdownDrainTimeout != 25*time.Second {
+		t.Errorf("ShutdownDrainTimeout default = %v, want 25s", cfg.ShutdownDrainTimeout)
+	}
+
+	t.Setenv("SHUTDOWN_DRAIN_TIMEOUT_MS", "1500")
+	cfg = loadConfig()
+	if cfg.ShutdownDrainTimeout != 1500*time.Millisecond {
+		t.Errorf("ShutdownDrainTimeout = %v, want 1.5s", cfg.ShutdownDrainTimeout)
+	}
+}

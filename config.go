@@ -61,6 +61,9 @@ type Config struct {
 	ShadowFilterSQLOperations []string // SQL operation types to filter: SELECT, INSERT_OVERWRITE, SUBMIT_TASK, etc.
 	ShadowFilterPatterns      []string // Regex patterns matched against full query text
 	ShadowSampleRate          float64  // 0.0 to 1.0 — fraction of queries to shadow (1.0 = all)
+	// Shutdown: how long open client connections get to reach an idle point after
+	// SIGTERM/SIGINT before they are force-closed. Negative is rejected.
+	ShutdownDrainTimeout time.Duration
 	// Debug logging
 	DebugLog bool // Enable verbose per-connection trace logging (DEBUG_LOG=true)
 }
@@ -145,6 +148,7 @@ func loadConfig() *Config {
 		ShadowFilterSQLOperations: getEnvList("SHADOW_FILTER_SQL_OPERATIONS", nil),
 		ShadowFilterPatterns:      getEnvList("SHADOW_FILTER_PATTERNS", nil),
 		ShadowSampleRate:          getEnvFloat("SHADOW_SAMPLE_RATE", 1.0),
+		ShutdownDrainTimeout:      time.Duration(getEnvInt("SHUTDOWN_DRAIN_TIMEOUT_MS", 25000)) * time.Millisecond,
 		// Debug logging (off by default; enable with DEBUG_LOG=true for per-connection traces)
 		DebugLog: getEnv("DEBUG_LOG", "false") == "true",
 	}

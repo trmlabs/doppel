@@ -88,6 +88,8 @@ When a client disconnects, the shadow worker performs a graceful drain to ensure
 
 This ensures accurate query counting — every query sent to primary is also sent to shadow, with no queries lost due to connection cleanup races.
 
+This drain is per client connection. When the proxy process itself shuts down (SIGTERM/SIGINT), client connections are drained as described in the README's [Shutdown](../README.md#shutdown) section, and shadow commands still queued at exit are dropped.
+
 ## How TLS works
 
 The proxy implements MySQL protocol SSL upgrade following the same pattern as StarRocks FE:
