@@ -562,9 +562,16 @@ func (p *TCPProxy) proxyWithMirrorWorker(client, primary net.Conn, shadowWorker 
 		if !dc.idle() {
 			return // shutting down: close between commands
 		}
-		// Read a complete MySQL packet from client (handles TCP fragmentation)
-		packet, err := clientReader.ReadMultiPacket()
+		// Wait for the first byte of the next command while idle, then mark the
+		// connection busy, so a drain that begins while the rest of the command
+		// is arriving lets it finish.
+		err := clientReader.ensureBytes(1)
 		dc.busy()
+		var packet []byte
+		if err == nil {
+			// Read a complete MySQL packet from client (handles TCP fragmentation)
+			packet, err = clientReader.ReadMultiPacket()
+		}
 		if err != nil {
 			if err != io.EOF && !dc.draining() {
 				log.Printf("Client read error: %v", err)

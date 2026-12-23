@@ -150,6 +150,29 @@ func (h *drainHarness) assertDrainCounts(t *testing.T, wantDrained, wantForced i
 	}
 }
 
+// waitConnState waits until d tracks exactly one connection and it is idle
+// (waiting for the client's next command) or busy, as idle says.
+func waitConnState(t *testing.T, d *clientDrainer, idle bool) {
+	t.Helper()
+	what := "the connection to be busy"
+	if idle {
+		what = "the connection to be idle"
+	}
+	waitFor(t, 5*time.Second, what, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if len(d.conns) != 1 {
+			return false
+		}
+		for c := range d.conns {
+			if c.waiting != idle {
+				return false
+			}
+		}
+		return true
+	})
+}
+
 // expectClosed asserts that the peer closed conn cleanly (FIN, not a timeout).
 func expectClosed(t *testing.T, conn net.Conn, within time.Duration) {
 	t.Helper()
@@ -341,6 +364,40 @@ func TestShutdownLetsInFlightMySQLQueryFinish(t *testing.T) {
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
 	h.assertDrainCounts(t, 1, 0)
+}
+
+// A command whose first bytes reached the proxy before shutdown began is not
+// cut: the drain waits for the rest, the primary gets the whole command and the
+// client its reply.
+func TestShutdownWaitsForMySQLCommandStillArriving(t *testing.T) {
+	primary := newFakeMySQLBackend(t, nil)
+	shadowHost, shadowPort := closedAddr(t)
+	proxy, h := mysqlDrainProxy(t, primary, shadowHost, shadowPort, 10*time.Second)
+
+	conn, _, _ := clientLogin(t, h.dial(t), false)
+	waitConnState(t, proxy.drainer, true)
+	query := buildMySQLQueryPacket("SELECT 1", 0)
+	if _, err := conn.Write(query[:6]); err != nil {
+		t.Fatal(err)
+	}
+	waitConnState(t, proxy.drainer, false)
+
+	h.cancel()
+	h.assertServing(t, "while a command was still arriving")
+	if _, err := conn.Write(query[6:]); err != nil {
+		t.Fatalf("write the rest of the command during drain: %v", err)
+	}
+	resp, err := readMySQLPacket(conn)
+	if err != nil || resp[4] != 0x00 {
+		t.Fatalf("reply to the command: %x, %v; want OK", resp, err)
+	}
+	expectClosed(t, conn, time.Second)
+	h.waitServed(t, 2*time.Second)
+	if _, _, cmds := primary.snapshot(); len(cmds) != 1 || !bytes.Equal(cmds[0], query) {
+		t.Errorf("primary received %x, want exactly the client's command %x", cmds, query)
+	}
+	h.assertDrainCounts(t, 1, 0)
+	h.waitHandlers(t, 1, 5*time.Second)
 }
 
 func TestShutdownForceClosesAfterDrainTimeout(t *testing.T) {
@@ -637,6 +694,37 @@ func TestShutdownWaitsForPgPipelineSync(t *testing.T) {
 	expectClosed(t, conn, time.Second)
 	h.waitServed(t, 2*time.Second)
 	h.assertDrainCounts(t, 1, 0)
+}
+
+// As on the MySQL path: a message whose first byte reached the proxy before
+// shutdown began is read in full, relayed and answered before the close.
+func TestShutdownWaitsForPgMessageStillArriving(t *testing.T) {
+	primary := newFakePgBackend(t, nil)
+	h := pgDrainProxy(t, primary, "", "", 10*time.Second)
+
+	conn := pgClientLogin(t, h)
+	waitConnState(t, h.d, true)
+	query := buildMessage(pgMsgQuery, []byte("SELECT 1\x00"))
+	if _, err := conn.Write(query[:3]); err != nil {
+		t.Fatal(err)
+	}
+	waitConnState(t, h.d, false)
+
+	h.cancel()
+	h.assertServing(t, "while a message was still arriving")
+	if _, err := conn.Write(query[3:]); err != nil {
+		t.Fatalf("write the rest of the message during drain: %v", err)
+	}
+	if got := readPgUntilReady(t, conn); !bytes.Equal(got, pgQueryResponse()) {
+		t.Fatalf("response differs:\n got %x\nwant %x", got, pgQueryResponse())
+	}
+	expectClosed(t, conn, time.Second)
+	h.waitServed(t, 2*time.Second)
+	if got := primary.received(); !bytes.Equal(got, []byte{pgMsgQuery}) {
+		t.Errorf("primary received frame types %q, want exactly one Query", got)
+	}
+	h.assertDrainCounts(t, 1, 0)
+	h.waitHandlers(t, 1, 5*time.Second)
 }
 
 func isTimeout(err error) bool {

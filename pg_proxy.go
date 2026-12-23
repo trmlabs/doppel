@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/tls"
@@ -321,8 +322,15 @@ func (p *PgProxy) runQueryLoop(client, primary net.Conn, clientAddr string, logg
 		if !inPipeline && !dc.idle() {
 			return // shutting down: close between commands
 		}
-		msg, err := ReadMessage(client)
+		// Read the message type while idle, then mark the connection busy, so a
+		// drain that begins while the rest of the message is arriving lets it finish.
+		var msgType [1]byte
+		_, err := io.ReadFull(client, msgType[:])
 		dc.busy()
+		var msg *PgPacket
+		if err == nil {
+			msg, err = ReadMessage(io.MultiReader(bytes.NewReader(msgType[:]), client))
+		}
 		if err != nil {
 			if err != io.EOF {
 				debugf(p.config, "PgProxy: client read err: %v", err)

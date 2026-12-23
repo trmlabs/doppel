@@ -1,6 +1,6 @@
 // drain.go — Graceful shutdown for client connections. On SIGTERM/SIGINT the
-// proxy stops accepting, /ready answers 503, commands already sent to the
-// primary finish and their responses reach the client, and each client is
+// proxy stops accepting, /ready answers 503, commands that have started to
+// arrive finish and their responses reach the client, and each client is
 // closed at its next idle point between commands. Connections still open after
 // SHUTDOWN_DRAIN_TIMEOUT_MS are force-closed. Queued shadow work is not waited
 // for: it is dropped when the process exits.
@@ -81,10 +81,10 @@ func (c *drainConn) idle() bool {
 	return true
 }
 
-// busy marks that a command was read and is being proxied; a drain lets it finish.
-// A drain that began after the read returned has already set a past read
-// deadline; clear it, since the command can still read from the client (pgwire
-// COPY FROM STDIN).
+// busy marks that the first byte of a command has arrived; a drain lets the
+// command arrive in full and finish. A drain that began after that byte was read
+// has already set a past read deadline; clear it, since the rest of the command
+// is still to be read.
 func (c *drainConn) busy() {
 	if c == nil {
 		return
