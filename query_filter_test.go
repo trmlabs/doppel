@@ -2935,7 +2935,6 @@ func TestSplitStatements_SkipsComments(t *testing.T) {
 		{"block_comment_between_clauses", "SELECT a /* it's; x */ FROM t", []string{"SELECT a   FROM t"}},
 		{"comments_between_statements", "SET CATALOG c; /* a;b */ USE s; -- it's\nSELECT 1", []string{"SET CATALOG c", "USE s", "SELECT 1"}},
 		{"crlf_line_endings", "-- it's; x\r\nSELECT 1;\r\n/* y; */\r\nSELECT 2", []string{"SELECT 1", "SELECT 2"}},
-		{"line_comment_ends_at_bare_cr", "SELECT 1 -- x\r; SELECT 2", []string{"SELECT 1", "SELECT 2"}},
 		{"optimizer_hint_with_semicolon", "SELECT /*+ SET_VAR(a='x;y') */ 1", []string{"SELECT   1"}},
 		{"empty_block_comment", "SELECT/**/1", []string{"SELECT 1"}},
 		{"line_comment_at_end_of_text", "SELECT 1; --", []string{"SELECT 1"}},
@@ -2977,6 +2976,8 @@ func TestSplitStatements_DialectDifferencesSplitAsBefore(t *testing.T) {
 		"SELECT a$b FROM t; /* it's */ SELECT 2",                  // '$' in a MySQL identifier
 		"SELECT $_x$ it's $_x$; DELETE FROM t",                    // tag starting with '_'
 		"SELECT 1 /* \xc3\xa9 */; SELECT $\xc3\xa9$ x $\xc3\xa9$", // non-ASCII tag
+		"SELECT 1 -- x\r; SELECT 2",                               // MySQL ends a line comment only at LF
+		"-- x\rSELECT 1\nDELETE FROM t",                           // StarRocks and PostgreSQL end it at CR
 	}
 
 	for _, q := range queries {
@@ -3008,6 +3009,8 @@ func TestExtractPrimarySQLOperation_CommentsWithSemicolonsAndQuotes(t *testing.T
 		{"nested_looking_block_comment", "/* /* */ SELECT 1", "SELECT"},
 		{"line_comment_between_keywords", "INSERT -- target\nOVERWRITE t SELECT 1", "INSERT_OVERWRITE"},
 		{"comment_only_statement", "SELECT 1; /* it's; done */", "SELECT"},
+		// A bare CR inside a line comment: split as before, so the operation is unchanged.
+		{"line_comment_with_bare_cr", "-- x\rSELECT 1\nDELETE FROM t", "DELETE"},
 	}
 
 	for _, tt := range tests {
@@ -3062,7 +3065,7 @@ func TestQueryFilter_WritesNearCommentsStayFiltered(t *testing.T) {
 		// Unterminated comments.
 		"/* ; DELETE FROM t",
 		"SELECT 1 /* ; DELETE FROM t",
-		// StarRocks ends a line comment at a bare CR.
+		// StarRocks and PostgreSQL end a line comment at a bare CR, MySQL does not.
 		"SELECT 1 -- x\r; DELETE FROM t",
 		// MySQL reads "--" without a space as two minus signs.
 		"SELECT 5--1; DELETE FROM t",

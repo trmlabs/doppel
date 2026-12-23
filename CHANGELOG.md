@@ -64,11 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mode filtered, so these reads were never mirrored. The statement splitter now
   skips `-- ` and `/* */` comments (hints included), so these reads are mirrored.
 - Only comments that MySQL, StarRocks and PostgreSQL all skip are skipped: `--`
-  needs a following space or control character and runs to the end of the line,
-  and `#` is not a comment. Where the dialects disagree (a MySQL executable comment
-  `/*!` or `/*M!`, a `/*` inside a block comment, a possible PostgreSQL
-  dollar-quoted string `$$` or `$tag$`, an unterminated `/*`), the query is split
-  as before, without comment handling.
+  needs a following space or control character and runs to the next LF, and `#`
+  is not a comment. Where the dialects disagree (a MySQL executable comment `/*!`
+  or `/*M!`, a `/*` inside a block comment, a possible PostgreSQL dollar-quoted
+  string `$$` or `$tag$`, an unterminated `/*`, or a CR not followed by LF inside
+  a `--` comment, where StarRocks and PostgreSQL end the comment and MySQL does
+  not), the query is split as before, without comment handling.
 - A line comment between keywords no longer changes the operation:
   `INSERT -- x` + newline + `OVERWRITE t ...` is now `INSERT_OVERWRITE`, as without
   the comment (it was `INSERT`). This can change what exclude mode matches.

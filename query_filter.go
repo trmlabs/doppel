@@ -232,12 +232,13 @@ func ExtractPrimarySQLOperation(queryText string) string {
 //
 // It skips only comments that MySQL, StarRocks and PostgreSQL all skip: "--"
 // followed by a space, a control character or the end of the text (MySQL's
-// rule), to the end of the line; and "/* ... */" up to the first "*/", hints
+// rule), up to the next LF; and "/* ... */" up to the first "*/", hints
 // included. "#" stays SQL: StarRocks has no such comment and PostgreSQL uses it
 // as an operator. Text the dialects read differently (a MySQL executable comment
 // "/*!" or "/*M!", "/*" inside a block comment, which PostgreSQL nests, a
-// possible PostgreSQL dollar-quoted string, or an unterminated "/*") is split by
-// splitStatementsIgnoringComments instead.
+// possible PostgreSQL dollar-quoted string, an unterminated "/*", or a CR not
+// followed by LF inside a "--" comment, which StarRocks and PostgreSQL end there
+// and MySQL does not) is split by splitStatementsIgnoringComments instead.
 func splitStatements(query string) []string {
 	if statements, ok := splitStatementsSkippingComments(query); ok {
 		return statements
@@ -289,9 +290,17 @@ func splitStatementsSkippingComments(query string) ([]string, bool) {
 
 		case c == '-' && i+1 < len(query) && query[i+1] == '-' &&
 			(i+2 == len(query) || query[i+2] <= ' '):
-			end := strings.IndexAny(query[i+2:], "\r\n")
+			rest := query[i+2:]
+			end := strings.IndexByte(rest, '\n')
 			if end < 0 {
-				end = len(query) - (i + 2)
+				end = len(rest)
+			}
+			line := rest[:end]
+			if end < len(rest) {
+				line = strings.TrimSuffix(line, "\r") // CRLF ends the comment in every dialect
+			}
+			if strings.IndexByte(line, '\r') >= 0 {
+				return nil, false
 			}
 			current.WriteByte(' ')
 			i += 2 + end - 1 // the line break itself is kept as whitespace
